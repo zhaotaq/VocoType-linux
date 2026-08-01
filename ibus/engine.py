@@ -28,13 +28,32 @@ gi.require_version('IBus', '1.0')
 from gi.repository import IBus, GLib
 
 from app.audio_utils import (
+    InputDeviceDecision,
     SAMPLE_RATE,
     DEFAULT_NATIVE_SAMPLE_RATE,
     load_audio_config,
+    resolve_input_device,
+    resolve_system_input_device,
     resample_audio,
 )
 from app.config import DEFAULT_CONFIG, load_config
+from app.dictation_history import DictationHistory
+from app.endpoint_detection import EndpointSettings, VoiceEndpointDetector
+from app.latency_metrics import LatencyMetrics
+from app.rime_context import contextual_candidate_order, normalize_rime_preedit
+from app.rime_profile import resolve_rime_profile
 from app.slm_polisher import SLMPolisher
+from app.text_corrections import TextCorrectionManager
+from app.typing_assistant import (
+    PendingTypingSuggestion,
+    TypingAssistantSettings,
+    is_sentence_closing_commit,
+    sentence_window_before_cursor,
+)
+from app.voice_commands import VoiceCommandProcessor
+from app.voice_session import VoiceSessionController
+from app.workflows import WorkflowDecision, WorkflowManager
+from ibus.status_indicator import RecordingStatusIndicator
 
 if TYPE_CHECKING:
     from pyrime.session import Session as RimeSession
@@ -43,7 +62,12 @@ logger = logging.getLogger(__name__)
 
 # 音频参数
 BLOCK_MS = 20
+# Avoid feeding complete silence/near-silence to an ASR model, which can
+# otherwise hallucinate a short, unrelated phrase.
+MIN_AUDIO_RMS = 8.0
+MIN_AUDIO_PEAK = 32
 DEFAULT_IBUS_CONFIG_PATH = "~/.config/vocotype/ibus.json"
+_CAPTURE_WAKEUP = object()
 
 AUDIO_DEVICE, CONFIGURED_SAMPLE_RATE = load_audio_config()
 
@@ -84,10 +108,172 @@ class DirectEditResult:
     key_events: tuple[tuple[int, int, int], ...] = ()
 
 
+@dataclass
+class VoiceToggleHotkey:
+    keyvals: tuple[int, ...]
+    modifiers: tuple[str, ...]
+    modifier_keyvals: tuple[int, ...]
+
+
 class VoCoTypeEngine(IBus.Engine):
     """VoCoType IBus语音输入引擎"""
 
     __gtype_name__ = 'VoCoTypeEngine'
+
+    VOICE_HOTKEY_MODIFIERS = ("ctrl", "shift", "alt", "super")
+    VOICE_TOGGLE_RELEASE_SUPPRESS_SEC = 0.45
+
+    @staticmethod
+    def _canonical_modifier(token: str) -> Optional[str]:
+        lowered = token.lower().strip()
+        if lowered in ("ctrl", "control", "ctl"):
+            return "ctrl"
+        if lowered == "shift":
+            return "shift"
+        if lowered in ("alt", "mod1"):
+            return "alt"
+        if lowered in ("super", "win", "meta", "cmd", "mod4"):
+            return "super"
+        return None
+
+    @classmethod
+    def _modifier_keyvals_for_name(cls, modifier: str) -> tuple[int, ...]:
+        if modifier == "ctrl":
+            return (int(IBus.KEY_Control_L), int(IBus.KEY_Control_R))
+        if modifier == "shift":
+            return (int(IBus.KEY_Shift_L), int(IBus.KEY_Shift_R))
+        if modifier == "alt":
+            return (int(IBus.KEY_Alt_L), int(IBus.KEY_Alt_R), int(IBus.KEY_Meta_L), int(IBus.KEY_Meta_R))
+        if modifier == "super":
+            return (int(IBus.KEY_Super_L), int(IBus.KEY_Super_R))
+        return ()
+
+    @classmethod
+    def _keyvals_for_hotkey_token(cls, token: str) -> tuple[int, ...]:
+        normalized = token.lower().strip()
+        if not normalized:
+            return ()
+
+        if len(normalized) == 1 and normalized.isdigit():
+            digit = int(normalized)
+            return (int(getattr(IBus, f"KEY_{digit}")),)
+
+        if len(normalized) == 1 and normalized.isalpha():
+            value = getattr(IBus, f"KEY_{normalized}", None)
+            return (int(value),) if value is not None else ()
+
+        function_match = re.fullmatch(r"f([1-9]|1[0-2])", normalized)
+        if function_match:
+            value = getattr(IBus, f"KEY_F{function_match.group(1)}", None)
+            return (int(value),) if value is not None else ()
+
+        return ()
+
+    def _parse_voice_hotkey(self, spec: str) -> Optional[VoiceToggleHotkey]:
+        tokens = [token for token in re.split(r"\s*\+\s*", spec.strip()) if token]
+        if not tokens:
+            return None
+
+        modifiers: list[str] = []
+        keyvals: tuple[int, ...] = ()
+        for token in tokens:
+            modifier = self._canonical_modifier(token)
+            if modifier:
+                if modifier not in modifiers:
+                    modifiers.append(modifier)
+                continue
+
+            if keyvals:
+                return None
+            keyvals = self._keyvals_for_hotkey_token(token)
+            if not keyvals:
+                return None
+
+        if not keyvals or not modifiers:
+            return None
+
+        modifier_keyvals: list[int] = []
+        for modifier in modifiers:
+            modifier_keyvals.extend(self._modifier_keyvals_for_name(modifier))
+
+        return VoiceToggleHotkey(
+            keyvals=keyvals,
+            modifiers=tuple(modifiers),
+            modifier_keyvals=tuple(dict.fromkeys(modifier_keyvals)),
+        )
+
+    def _load_voice_hotkey(self, config_key: str, default_spec: str) -> VoiceToggleHotkey:
+        hotkeys_config = self._runtime_config.get("hotkeys", {})
+        spec = default_spec
+        if isinstance(hotkeys_config, dict):
+            configured = hotkeys_config.get(config_key)
+            if isinstance(configured, str) and configured.strip():
+                spec = configured.strip()
+
+        hotkey = self._parse_voice_hotkey(spec)
+        if hotkey is not None:
+            return hotkey
+
+        logger.warning("语音快捷键配置无效(%s=%r)，回退到 %s", config_key, spec, default_spec)
+        fallback = self._parse_voice_hotkey(default_spec)
+        if fallback is None:
+            raise RuntimeError(f"默认语音快捷键不可用: {default_spec}")
+        return fallback
+
+    @staticmethod
+    def _describe_voice_hotkey(hotkey: VoiceToggleHotkey) -> str:
+        modifier_names = {
+            "ctrl": "Ctrl",
+            "shift": "Shift",
+            "alt": "Alt",
+            "super": "Super",
+        }
+        key_name = "?"
+        first_keyval = hotkey.keyvals[0] if hotkey.keyvals else 0
+        if IBus.KEY_0 <= first_keyval <= IBus.KEY_9:
+            key_name = chr(ord("0") + int(first_keyval - IBus.KEY_0))
+        elif IBus.KEY_a <= first_keyval <= IBus.KEY_z:
+            key_name = chr(ord("a") + int(first_keyval - IBus.KEY_a))
+        else:
+            for index in range(1, 13):
+                if first_keyval == getattr(IBus, f"KEY_F{index}", None):
+                    key_name = f"F{index}"
+                    break
+        return "+".join([*(modifier_names.get(m, m) for m in hotkey.modifiers), key_name])
+
+    @staticmethod
+    def _modifier_held(name: str, state: int) -> bool:
+        if name == "ctrl":
+            return bool(state & IBus.ModifierType.CONTROL_MASK)
+        if name == "shift":
+            return bool(state & IBus.ModifierType.SHIFT_MASK)
+        if name == "alt":
+            return bool(state & IBus.ModifierType.MOD1_MASK)
+        if name == "super":
+            return bool(
+                state
+                & (IBus.ModifierType.SUPER_MASK | IBus.ModifierType.MOD4_MASK)
+            )
+        return False
+
+    def _voice_hotkey_matches(
+        self,
+        hotkey: VoiceToggleHotkey,
+        keyval: int,
+        state: int,
+    ) -> bool:
+        if keyval not in hotkey.keyvals:
+            return False
+
+        required = set(hotkey.modifiers)
+        for modifier in self.VOICE_HOTKEY_MODIFIERS:
+            held = self._modifier_held(modifier, state)
+            if modifier in required:
+                if not held:
+                    return False
+            elif held:
+                return False
+        return True
 
     # PTT触发键
     PTT_KEYVAL = IBus.KEY_F9
@@ -113,6 +299,7 @@ class VoCoTypeEngine(IBus.Engine):
         IBus.KEY_Down: 108,
         IBus.KEY_Home: 102,
         IBus.KEY_End: 107,
+        IBus.KEY_Return: 28,
         IBus.KEY_a: 30,
         IBus.KEY_z: 44,
     }
@@ -137,6 +324,7 @@ class VoCoTypeEngine(IBus.Engine):
     _shared_asr_initializing = False
     _shared_asr_ready = threading.Event()
     _shared_asr_init_error: Optional[str] = None
+    _shared_asr_generation = 0
 
     def __init__(self, bus: IBus.Bus, object_path: str):
         # 需要显式传入 DBus 连接与 object_path，避免 GLib g_variant object_path 断言失败。
@@ -148,38 +336,287 @@ class VoCoTypeEngine(IBus.Engine):
         self._is_recording = False
         self._recording_long_mode = False
         self._recording_edit_mode = False
+        self._recording_auto_submit = False
+        self._recording_assistant_mode = ""
+        self._recording_by_toggle = False
+        self._recording_workflow = WorkflowDecision()
+        self._suppress_voice_toggle_release_until = 0.0
+        # Ignore auto-repeat while one Alt+number key is physically held.
+        # Without this latch a slightly long press can start and immediately
+        # stop a recording, which looks like the shortcut did nothing.
+        self._pressed_voice_toggle_keyvals: set[int] = set()
         self._audio_frames: list[np.ndarray] = []
         self._audio_queue: queue.Queue = queue.Queue(maxsize=500)
+        self._audio_callback_status_count = 0
+        self._audio_input_overflow_count = 0
+        self._audio_queue_dropped_blocks = 0
         self._stop_event = threading.Event()
         self._capture_thread: Optional[threading.Thread] = None
+        self._capture_stop_event: Optional[threading.Event] = None
+        self._endpoint_detector: Optional[VoiceEndpointDetector] = None
         self._stream = None
         self._edit_snapshot: Optional[SurroundingSnapshot] = None
+        self._assistant_snapshot: Optional[SurroundingSnapshot] = None
         self._edit_undo_stack: list[str] = []
         self._edit_redo_stack: list[str] = []
         self._voice_clipboard = ""
         self._engine_enabled = False
         self._has_focus = False
+        self._focus_generation = 0
+        self._recording_focus_generation = 0
+        # Monotonic recording session token.  Background ASR/SLM callbacks
+        # carry this token so a late result from an older recording cannot
+        # repaint the current status or commit into a newer session.
+        self._voice_session_id = 0
+        self._voice_session_controller = VoiceSessionController()
+        self._latency_metrics = LatencyMetrics()
         self._replace_capability_state = "unknown"  # unknown/supported/unsupported
         self._last_text_change_source = "none"  # none / voice_edit / app_commit
         self._last_internal_edit_text: Optional[str] = None
+        self._client_capabilities = 0
+        self._window_context_cache = "window=unavailable(reason=not-collected)"
+        self._window_context_cache_ts = 0.0
 
         # 运行配置（用于长句模式）
         self._runtime_config = load_ibus_config()
+        self._rime_profile = resolve_rime_profile(self._runtime_config)
         self._slm_polisher = SLMPolisher(self._runtime_config.get("slm", {}))
+        self._typing_assistant_settings = TypingAssistantSettings.from_mapping(
+            self._runtime_config.get("typing_assistant", {})
+        )
+        self._typing_generation = 0
+        self._typing_timer_id = 0
+        self._typing_request_active = False
+        self._typing_pending: Optional[PendingTypingSuggestion] = None
+        self._typing_suppressed_release_keyvals: set[int] = set()
+        self._input_purpose = None
+        self._input_hints = None
+        slm_config = self._runtime_config.get("slm", {})
+        self._slm_fallback_to_original = (
+            bool(slm_config.get("fallback_to_original", True))
+            if isinstance(slm_config, dict)
+            else True
+        )
+        self._workflow_manager = WorkflowManager(
+            self._runtime_config.get("workflows", {})
+        )
+        self._voice_command_processor = VoiceCommandProcessor(
+            self._runtime_config.get("voice_commands", {})
+        )
+        self._correction_manager = TextCorrectionManager(
+            self._runtime_config.get("corrections", {})
+        )
+        assistant_config = self._runtime_config.get("assistant", {})
+        if not isinstance(assistant_config, dict):
+            assistant_config = {}
+        self._assistant_enabled = bool(assistant_config.get("enabled", False))
+        self._assistant_ask_requires_selection = bool(
+            assistant_config.get("ask_requires_selection", True)
+        )
+        self._assistant_translation_target = str(
+            assistant_config.get("translation_target", "English") or "English"
+        ).strip()[:80]
+        try:
+            assistant_max_source = int(assistant_config.get("max_source_chars", 12000))
+        except (TypeError, ValueError):
+            assistant_max_source = 12000
+        self._assistant_max_source_chars = max(256, min(100000, assistant_max_source))
+        try:
+            assistant_max_output = int(assistant_config.get("max_output_chars", 8000))
+        except (TypeError, ValueError):
+            assistant_max_output = 8000
+        self._assistant_max_output_chars = max(256, min(50000, assistant_max_output))
         logger.info("IBus SLM 长句润色: enabled=%s", self._slm_polisher.enabled)
+        logger.info(
+            "IBus SLM 密钥来源: source=%s configured=%s",
+            self._slm_polisher.api_key_source,
+            bool(self._slm_polisher.api_key),
+        )
+        logger.info("IBus 工作流: enabled=%s", self._workflow_manager.enabled)
+        logger.info("IBus 确定性语音格式命令: enabled=%s", self._voice_command_processor.enabled)
+        logger.info("IBus 个人纠错表: enabled=%s", self._correction_manager.enabled)
+        logger.info(
+            "IBus Rime 配置: source=%s user=%s schema=%s learning=%s grammar=%s model=%s",
+            self._rime_profile.source,
+            self._rime_profile.user_data_dir,
+            self._rime_profile.schema,
+            self._rime_profile.learning_enabled,
+            self._rime_profile.grammar_enabled,
+            self._rime_profile.grammar_available,
+        )
+        logger.info(
+            "IBus 实体键盘 AI 纠错: enabled=%s mode=%s idle_ms=%s",
+            self._typing_assistant_settings.enabled,
+            self._typing_assistant_settings.mode,
+            self._typing_assistant_settings.idle_ms,
+        )
+        logger.info(
+            "IBus AI 助手模式: enabled=%s target=%s",
+            self._assistant_enabled,
+            self._assistant_translation_target,
+        )
+        ui_config = self._runtime_config.get("ui", {})
+        external_status_enabled = (
+            bool(ui_config.get("external_status", True))
+            if isinstance(ui_config, dict)
+            else True
+        )
+        self._status_indicator = RecordingStatusIndicator(
+            enabled=external_status_enabled,
+            style=str(ui_config.get("status_style", "auto")),
+        )
+        self._voice_status_generation = 0
+        output_config = self._runtime_config.get("output", {})
+        try:
+            configured_submit_delay = int(output_config.get("auto_submit_delay_ms", 120))
+        except (AttributeError, TypeError, ValueError):
+            configured_submit_delay = 120
+        self._auto_submit_delay_ms = max(0, min(2000, configured_submit_delay))
+        try:
+            configured_history_size = int(output_config.get("max_history", 5))
+        except (AttributeError, TypeError, ValueError):
+            configured_history_size = 5
+        persist_history = bool(output_config.get("persist_history", False))
+        try:
+            persistent_history_limit = int(
+                output_config.get("persistent_history_limit", 50)
+            )
+        except (AttributeError, TypeError, ValueError):
+            persistent_history_limit = 50
+        history_path = str(
+            output_config.get(
+                "history_file",
+                "~/.local/state/vocotype/dictation-history.json",
+            )
+            or ""
+        ).strip()
+        self._dictation_history = DictationHistory(
+            persistent_history_limit if persist_history else configured_history_size,
+            persist_path=history_path if persist_history and history_path else None,
+        )
 
         # ASR服务使用类级共享实例
         self._native_sample_rate = CONFIGURED_SAMPLE_RATE
+        audio_config = self._runtime_config.get("audio", {})
+        try:
+            configured_preflight_ms = int(
+                audio_config.get("preflight_timeout_ms", 250)
+            )
+        except (AttributeError, TypeError, ValueError):
+            configured_preflight_ms = 250
+        self._audio_preflight_timeout_ms = max(50, min(1000, configured_preflight_ms))
+        self._endpoint_settings = EndpointSettings.from_mapping(
+            self._runtime_config.get("vad", {})
+        )
+        logger.info(
+            "IBus 说完自动停止: enabled=%s silence_ms=%d max_recording_ms=%d",
+            self._endpoint_settings.enabled,
+            self._endpoint_settings.silence_ms,
+            self._endpoint_settings.max_recording_ms,
+        )
 
         # Rime 集成（使用 pyrime 直接调用 librime）
         # 如果未安装 pyrime，则禁用 Rime 集成
         self._rime_session: Optional[RimeSession] = None
+        self._rime_context_session: Optional[RimeSession] = None
         self._rime_available = self._check_rime_available()
         self._rime_enabled = self._rime_available  # 只有 pyrime 可用时才启用
         self._rime_init_lock = threading.Lock()
-        self._client_capabilities = 0
-        self._window_context_cache = "window=unavailable(reason=not-collected)"
-        self._window_context_cache_ts = 0.0
+        runtime_rime_config = self._runtime_config.get("rime", {})
+        if not isinstance(runtime_rime_config, dict):
+            runtime_rime_config = {}
+        contextual_config = runtime_rime_config.get("contextual_ranking", {})
+        if not isinstance(contextual_config, dict):
+            contextual_config = {}
+        self._rime_contextual_enabled = bool(
+            contextual_config.get("enabled", True)
+        )
+        try:
+            self._rime_context_max_previous_chars = max(
+                1,
+                min(32, int(contextual_config.get("max_previous_chars", 12))),
+            )
+        except (TypeError, ValueError):
+            self._rime_context_max_previous_chars = 12
+        try:
+            self._rime_context_max_code_chars = max(
+                4,
+                min(128, int(contextual_config.get("max_code_chars", 48))),
+            )
+        except (TypeError, ValueError):
+            self._rime_context_max_code_chars = 48
+        try:
+            self._rime_context_ttl_seconds = max(
+                0.5,
+                min(30.0, int(contextual_config.get("ttl_ms", 5000)) / 1000.0),
+            )
+        except (TypeError, ValueError):
+            self._rime_context_ttl_seconds = 5.0
+        self._rime_previous_code = ""
+        self._rime_previous_commit = ""
+        self._rime_previous_commit_at = 0.0
+        self._rime_shadow_code = ""
+        self._rime_display_order: tuple[int, ...] = ()
+        self._rime_display_cursor = 0
+        self._rime_select_keys = "1234567890"
+        self._normal_record_hotkey = self._load_voice_hotkey(
+            "ibus_normal_toggle",
+            "Alt+1",
+        )
+        self._long_record_hotkey = self._load_voice_hotkey(
+            "ibus_long_toggle",
+            "Alt+2",
+        )
+        self._submit_record_hotkey = self._load_voice_hotkey(
+            "ibus_submit_toggle",
+            "Alt+3",
+        )
+        self._ask_record_hotkey = self._load_voice_hotkey(
+            "ibus_ask_toggle",
+            "Alt+4",
+        )
+        self._translate_record_hotkey = self._load_voice_hotkey(
+            "ibus_translate_toggle",
+            "Alt+5",
+        )
+        assistant_hotkeys = (self._ask_record_hotkey, self._translate_record_hotkey)
+        self._voice_toggle_keyvals = tuple(
+            sorted(
+                set(self._normal_record_hotkey.keyvals)
+                | set(self._long_record_hotkey.keyvals)
+                | set(self._submit_record_hotkey.keyvals)
+                | {
+                    keyval
+                    for hotkey in assistant_hotkeys
+                    for keyval in hotkey.keyvals
+                }
+            )
+        )
+        self._voice_toggle_modifier_keyvals = tuple(
+            sorted(
+                set(self._normal_record_hotkey.modifier_keyvals)
+                | set(self._long_record_hotkey.modifier_keyvals)
+                | set(self._submit_record_hotkey.modifier_keyvals)
+                | {
+                    keyval
+                    for hotkey in assistant_hotkeys
+                    for keyval in hotkey.modifier_keyvals
+                }
+            )
+        )
+        self._pyatspi_module = None
+        self._pyatspi_available: Optional[bool] = None
+        self._pyatspi_error_logged = False
+        self._last_lifecycle_log: dict[str, tuple[float, str]] = {}
+        logger.info(
+            "IBus 语音快捷键: normal=%s long=%s submit=%s ask=%s translate=%s assistant_enabled=%s",
+            self._describe_voice_hotkey(self._normal_record_hotkey),
+            self._describe_voice_hotkey(self._long_record_hotkey),
+            self._describe_voice_hotkey(self._submit_record_hotkey),
+            self._describe_voice_hotkey(self._ask_record_hotkey),
+            self._describe_voice_hotkey(self._translate_record_hotkey),
+            self._assistant_enabled,
+        )
 
         if self._rime_available:
             logger.info(
@@ -200,6 +637,17 @@ class VoCoTypeEngine(IBus.Engine):
         except ImportError:
             logger.info("pyrime 未安装，Rime 集成功能将被禁用")
             return False
+
+    @staticmethod
+    def _audio_has_signal(audio_data: np.ndarray) -> tuple[bool, float, int]:
+        """Return whether a captured int16 buffer contains usable signal."""
+
+        if audio_data.size == 0:
+            return False, 0.0, 0
+        values = np.asarray(audio_data, dtype=np.int32).reshape(-1)
+        rms = float(np.sqrt(np.mean(values.astype(np.float64) ** 2)))
+        peak = int(np.max(np.abs(values)))
+        return bool(rms >= MIN_AUDIO_RMS or peak >= MIN_AUDIO_PEAK), rms, peak
 
     def _format_capabilities(self, caps: Optional[int] = None) -> str:
         value = int(self._client_capabilities if caps is None else caps)
@@ -318,9 +766,7 @@ class VoCoTypeEngine(IBus.Engine):
             "sur="
             f"len={len(snapshot.text)} cursor={snapshot.cursor_pos} anchor={snapshot.anchor_pos} "
             f"sel={len(snapshot.selected_text)} "
-            f"prev='{self._clip_probe_text(previous_sentence)}' "
-            f"cur='{self._clip_probe_text(current_sentence)}' "
-            f"selected='{self._clip_probe_text(snapshot.selected_text)}'"
+            f"prev_len={len(previous_sentence)} cur_len={len(current_sentence)}"
         )
 
     def _build_lifecycle_context(self, include_surrounding: bool = False) -> str:
@@ -339,40 +785,55 @@ class VoCoTypeEngine(IBus.Engine):
                 f"enabled:{int(self._rime_enabled)} "
                 f"session:{int(self._rime_session is not None)}"
             ),
-            self._get_active_window_context(),
         ]
         if include_surrounding:
             parts.append(self._get_surrounding_debug_context())
         return "; ".join(parts)
 
     def _log_lifecycle(self, event: str, include_surrounding: bool = False) -> None:
-        logger.info(
+        logger.debug(
             "Lifecycle[%s]: %s",
             event,
             self._build_lifecycle_context(include_surrounding=include_surrounding),
         )
 
     def _resolve_input_device(self, sd):
-        """选择可用的输入设备，优先使用显式配置。"""
-        if AUDIO_DEVICE is not None:
-            try:
-                info = sd.query_devices(AUDIO_DEVICE)
-                if info.get("max_input_channels", 0) > 0:
-                    return AUDIO_DEVICE
-                logger.warning("设备 %s 无输入通道，回退选择输入设备", AUDIO_DEVICE)
-            except Exception as exc:
-                logger.warning("查询设备 %s 失败: %s", AUDIO_DEVICE, exc)
+        """Select an input device and retain an explainable fallback state."""
+        decision = resolve_input_device(sd, AUDIO_DEVICE)
+        self._input_device_decision = decision
+        if decision.available:
+            if decision.fallback_used:
+                logger.warning("%s", decision.message)
+            else:
+                logger.info("麦克风选择完成: status=%s", decision.status)
+            return decision.device
+        logger.warning("%s", decision.message)
+        return None
+
+    def _preflight_input_device(self, sd, device, sample_rate) -> str:
+        """Validate the selected microphone before entering transcription."""
+        try:
+            info = sd.query_devices(device if device is not None else None, kind="input")
+        except TypeError:
+            info = sd.query_devices(device if device is not None else None)
+        except Exception as exc:
+            raise RuntimeError(f"无法查询麦克风设备: {exc}") from exc
+
+        if not isinstance(info, dict) or info.get("max_input_channels", 0) <= 0:
+            raise RuntimeError("当前输入设备没有可用的麦克风通道")
 
         try:
-            devices = sd.query_devices()
-            for idx, info in enumerate(devices):
-                if info.get("max_input_channels", 0) > 0:
-                    logger.info("回退至输入设备 #%s (%s)", idx, info.get("name", "unknown"))
-                    return idx
+            sd.check_input_settings(
+                device=device,
+                samplerate=sample_rate,
+                channels=1,
+                dtype="int16",
+            )
         except Exception as exc:
-            logger.warning("查询输入设备列表失败: %s", exc)
+            name = str(info.get("name", "当前输入设备"))
+            raise RuntimeError(f"麦克风“{name}”不支持当前采样设置") from exc
 
-        return None
+        return str(info.get("name", "unknown"))
 
     def _resolve_sample_rate(self, sd, device, preferred):
         """选择可用采样率，优先使用指定值。"""
@@ -404,6 +865,144 @@ class VoCoTypeEngine(IBus.Engine):
 
         return preferred or SAMPLE_RATE
 
+    def _input_stream_candidates(self, sd, primary) -> list[int | str | None]:
+        """Return a small, ordered set of distinct input candidates."""
+        candidates: list[int | str | None] = []
+        seen_names: set[str] = set()
+        seen_values: set[tuple[str, str]] = set()
+
+        def add(candidate) -> None:
+            value_key = (type(candidate).__name__, repr(candidate))
+            if value_key in seen_values:
+                return
+            try:
+                try:
+                    info = sd.query_devices(candidate, kind="input")
+                except TypeError:
+                    info = sd.query_devices(candidate)
+            except Exception:
+                return
+            if not isinstance(info, dict):
+                return
+            try:
+                channels = int(info.get("max_input_channels", 0) or 0)
+            except (TypeError, ValueError):
+                return
+            if channels <= 0:
+                return
+            normalized_name = " ".join(str(info.get("name", "")).split()).casefold()
+            if normalized_name and normalized_name in seen_names:
+                return
+            seen_values.add(value_key)
+            if normalized_name:
+                seen_names.add(normalized_name)
+            candidates.append(candidate)
+
+        add(primary)
+        add(resolve_system_input_device(sd))
+        try:
+            devices = sd.query_devices()
+        except Exception:
+            devices = ()
+        if not isinstance(devices, dict):
+            try:
+                device_rows = enumerate(devices)
+            except TypeError:
+                device_rows = iter(())
+            for index, _info in device_rows:
+                add(index)
+                # Avoid turning one failed shortcut into a long sequence of
+                # PortAudio timeouts on hosts that expose many aliases.
+                if len(candidates) >= 4:
+                    break
+        return candidates
+
+    def _open_input_stream_with_fallback(
+        self,
+        sd,
+        decision: InputDeviceDecision,
+        callback,
+    ) -> tuple[object, int, str, InputDeviceDecision]:
+        """Open the chosen microphone and retry other inputs if it cannot start."""
+        candidates = self._input_stream_candidates(sd, decision.device)
+        if not candidates:
+            raise RuntimeError("没有检测到可用麦克风")
+
+        for attempt, candidate in enumerate(candidates):
+            stream = None
+            first_frame_event = threading.Event()
+            try:
+                sample_rate = self._resolve_sample_rate(
+                    sd,
+                    candidate,
+                    CONFIGURED_SAMPLE_RATE,
+                )
+                device_name = self._preflight_input_device(sd, candidate, sample_rate)
+                block_size = int(sample_rate * BLOCK_MS / 1000)
+
+                def attempt_callback(indata, frame_count, time_info, status):
+                    first_frame_event.set()
+                    callback(indata, frame_count, time_info, status)
+
+                stream = sd.InputStream(
+                    samplerate=sample_rate,
+                    blocksize=block_size,
+                    device=candidate,
+                    channels=1,
+                    dtype="int16",
+                    callback=attempt_callback,
+                )
+                stream.start()
+                if not first_frame_event.wait(
+                    self._audio_preflight_timeout_ms / 1000.0
+                ):
+                    raise RuntimeError("麦克风已打开但没有产生音频帧")
+
+                if attempt == 0:
+                    selected_decision = decision
+                else:
+                    safe_name = " ".join(str(device_name or "其他输入设备").split())[:120]
+                    message = (
+                        f"首选麦克风无法启动，已临时切换到“{safe_name}”；"
+                        "保存的设备选择没有改变。"
+                        if decision.configured_requested
+                        else f"系统默认麦克风无法启动，已临时切换到“{safe_name}”；"
+                        "不会修改麦克风配置。"
+                    )
+                    selected_decision = InputDeviceDecision(
+                        device=candidate,
+                        name=safe_name,
+                        status="runtime_fallback",
+                        available=True,
+                        configured_requested=decision.configured_requested,
+                        configured_available=False,
+                        fallback_used=True,
+                        message=message,
+                    )
+                    logger.warning("%s", message)
+                return stream, sample_rate, device_name, selected_decision
+            except Exception:
+                logger.info(
+                    "麦克风候选设备启动失败，attempt=%d/%d",
+                    attempt + 1,
+                    len(candidates),
+                )
+                if stream is not None:
+                    try:
+                        stream.stop()
+                    except Exception:
+                        pass
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+                while not self._audio_queue.empty():
+                    try:
+                        self._audio_queue.get_nowait()
+                    except queue.Empty:
+                        break
+        raise RuntimeError("所有可用麦克风均无法启动，请检查系统输入设备和权限")
+
     def _read_schema_from_yaml(self, user_yaml: Path) -> Optional[str]:
         """从指定 user.yaml 读取用户偏好方案"""
         if not user_yaml.exists():
@@ -431,12 +1030,9 @@ class VoCoTypeEngine(IBus.Engine):
         return None
 
     def _get_preferred_rime_schema(self, user_data_dir: Path) -> Optional[str]:
-        """优先读取 vocotype 的 user.yaml，失败再回退 user_data_dir"""
-        vocotype_yaml = Path.home() / ".config" / "vocotype" / "rime" / "user.yaml"
-        preferred = self._read_schema_from_yaml(vocotype_yaml)
-        if preferred:
-            return preferred
-        return self._read_schema_from_yaml(user_data_dir / "user.yaml")
+        """Read schema only from the selected Rime source of truth."""
+        configured = str(getattr(self._rime_profile, "schema", "") or "").strip()
+        return configured or self._read_schema_from_yaml(user_data_dir / "user.yaml")
 
     # 默认 schema：朙月拼音，librime 自带
     DEFAULT_RIME_SCHEMA = "luna_pinyin"
@@ -455,37 +1051,20 @@ class VoCoTypeEngine(IBus.Engine):
             session = None
             session_tracked = False
             try:
-                # 确保日志目录存在
-                log_dir = Path.home() / ".local" / "share" / "vocotype" / "rime"
+                profile = self._rime_profile
+                # Only the resolved profile is used.  In particular, never
+                # splice live ~/.config/ibus/rime and ~/.config/vocotype/rime
+                # together with runtime symlinks.
+                log_dir = profile.log_dir
                 log_dir.mkdir(parents=True, exist_ok=True)
 
                 from pyrime.api import Traits, API
                 from pyrime.session import Session
                 from pyrime.ime import Context
 
-                # 按优先级选择用户目录
-                # 1. 优先使用有 default.yaml 的用户目录（用户自定义配置）
-                # 2. 否则使用 ibus-rime 目录（如果存在）
-                # 3. 最后使用 vocotype 目录
-                vocotype_user_dir = Path.home() / ".config" / "vocotype" / "rime"
-                ibus_rime_user = Path.home() / ".config" / "ibus" / "rime"
-
-                if (ibus_rime_user / "default.yaml").exists():
-                    user_data_dir = ibus_rime_user
-                elif (vocotype_user_dir / "default.yaml").exists():
-                    user_data_dir = vocotype_user_dir
-                elif ibus_rime_user.exists():
-                    user_data_dir = ibus_rime_user
-                else:
-                    user_data_dir = vocotype_user_dir
-                    user_data_dir.mkdir(parents=True, exist_ok=True)
-
-                # 查找共享数据目录
-                shared_dirs = [
-                    Path("/usr/share/rime-data"),
-                    Path("/usr/local/share/rime-data"),
-                ]
-                shared_data_dir = next((d for d in shared_dirs if d.exists()), None)
+                user_data_dir = profile.user_data_dir
+                user_data_dir.mkdir(parents=True, exist_ok=True)
+                shared_data_dir = profile.shared_data_dir
                 if shared_data_dir is None:
                     logger.error("找不到 Rime 共享数据目录")
                     return False
@@ -496,31 +1075,12 @@ class VoCoTypeEngine(IBus.Engine):
                     logger.error("找不到 Rime 配置文件（用户和系统目录都缺少 default.yaml）")
                     return False
 
-                # 仅在使用 vocotype 目录时创建符号链接
-                if user_data_dir == vocotype_user_dir:
-                    for subdir in ["build", "lua", "cn_dicts", "en_dicts", "opencc", "others"]:
-                        link_path = user_data_dir / subdir
-                        if link_path.exists() or link_path.is_symlink():
-                            continue
-                        # 优先 ibus-rime 用户目录
-                        target_path = ibus_rime_user / subdir
-                        if not target_path.exists():
-                            target_path = shared_data_dir / subdir
-                        if target_path.exists():
-                            try:
-                                link_path.symlink_to(target_path)
-                                logger.debug("创建 %s 符号链接: %s -> %s", subdir, link_path, target_path)
-                            except OSError as e:
-                                logger.warning("创建 %s 符号链接失败: %s", subdir, e)
-
-                # 注意：pyrime 编译版本中 user_data_dir 和 log_dir 字段位置与 .pyi 存根相反。
-                # 实测：传入 user_data_dir 的值被 librime 用作 log_dir，
-                #       传入 log_dir 的值被 librime 用作 user_data_dir（读取 schema/build）。
-                # 因此这里交换两个字段，使 librime 能正确读取用户配置目录中的 schema 和 build。
+                # pyrime 0.2.3 与当前 .pyi 均按名称传递这两个目录；保持
+                # user_data_dir/log_dir 原位，避免把构建数据写入日志目录。
                 traits = Traits(
                     shared_data_dir=str(shared_data_dir),
-                    user_data_dir=str(log_dir),      # pyrime bug: 此值实为 librime log_dir
-                    log_dir=str(user_data_dir),       # pyrime bug: 此值实为 librime user_data_dir
+                    user_data_dir=str(user_data_dir),
+                    log_dir=str(log_dir),
                     distribution_name="VoCoType",
                     distribution_code_name="vocotype",
                     distribution_version="1.0",
@@ -611,11 +1171,18 @@ class VoCoTypeEngine(IBus.Engine):
             logger.debug("enable 阶段请求 surrounding text 失败: %s", exc)
         self._log_lifecycle("enable", include_surrounding=self._supports_surrounding_text())
 
+        # Honour the configured preload flag. Model loading stays on the
+        # existing background initializer, so typing is not blocked and the
+        # first Alt+number dictation no longer pays the full cold-start cost.
+        asr_config = self._runtime_config.get("asr", {})
+        if isinstance(asr_config, dict) and bool(asr_config.get("preload", True)):
+            self._ensure_asr_ready()
+
     def do_set_capabilities(self, caps):
         """记录客户端能力（用于 surrounding text 调试输出）"""
         previous = self._client_capabilities
         self._client_capabilities = int(caps)
-        logger.info(
+        logger.debug(
             "Lifecycle[capabilities]: old=0x%x[%s] new=0x%x[%s]; %s",
             previous,
             self._format_capabilities(previous),
@@ -624,19 +1191,34 @@ class VoCoTypeEngine(IBus.Engine):
             self._build_lifecycle_context(include_surrounding=False),
         )
 
+    def do_set_content_type(self, purpose, hints):
+        """Remember input purpose so AI never reads passwords or PIN fields."""
+        self._input_purpose = purpose
+        self._input_hints = hints
+        if self._typing_input_is_sensitive():
+            self._cancel_typing_assistant(clear_ui=True)
+
     def do_disable(self):
         """引擎禁用时清理资源（IBus不会调用do_destroy）"""
         self._log_lifecycle("disable", include_surrounding=self._supports_surrounding_text())
         self._engine_enabled = False
+        self._cancel_typing_assistant(clear_ui=True)
 
         # 停止录音
         if self._is_recording:
             self._stop_recording()
+        else:
+            # A previous stop may have timed out while the daemon thread was
+            # still unwinding. Always make a best-effort join on disable so a
+            # trailing capture worker cannot outlive the engine lifecycle.
+            self._stop_audio_capture()
+            self._close_voice_status()
 
         # 清除UI
         self._clear_preedit()
         self.hide_lookup_table()
         self._edit_snapshot = None
+        self._destroy_rime_context_session()
 
         # 释放Rime session（因为IBus不会调用do_destroy）
         if self._rime_session:
@@ -659,10 +1241,26 @@ class VoCoTypeEngine(IBus.Engine):
     def do_destroy(self):
         """引擎销毁时清理资源"""
         self._log_lifecycle("destroy", include_surrounding=False)
+        self._cancel_typing_assistant(clear_ui=True)
 
         # 停止录音
         if self._is_recording:
             self._stop_recording()
+        else:
+            self._stop_audio_capture()
+            self._close_voice_status()
+        try:
+            if not self._dictation_history.flush():
+                logger.warning(
+                    "语音历史未能完全写入: reason=%s",
+                    self._dictation_history.persistence_error() or "timeout",
+                )
+        except Exception:
+            pass
+        try:
+            self._latency_metrics.flush()
+        except Exception:
+            pass
 
         # 关闭音频流
         if self._stream:
@@ -672,6 +1270,7 @@ class VoCoTypeEngine(IBus.Engine):
                 pass
 
         # 释放Rime session
+        self._destroy_rime_context_session()
         if self._rime_session:
             try:
                 session_id = self._rime_session.id
@@ -689,16 +1288,33 @@ class VoCoTypeEngine(IBus.Engine):
 
     def do_focus_in(self):
         """获得输入焦点"""
+        self._focus_generation += 1
         self._has_focus = True
+        self._cancel_typing_assistant(clear_ui=True)
         self._log_lifecycle("focus-in", include_surrounding=False)
 
     def do_focus_out(self):
         """失去输入焦点"""
+        self._focus_generation += 1
         self._has_focus = False
+        self._cancel_typing_assistant(clear_ui=True)
         self._log_lifecycle("focus-out", include_surrounding=False)
-        if self._is_recording:
-            self._stop_recording()
+        reset_rime_context = getattr(self, "_reset_rime_context", None)
+        if callable(reset_rime_context):
+            reset_rime_context()
         # 清除 Rime 组合
+        if self._rime_session:
+            try:
+                self._rime_session.clear_composition()
+            except Exception:
+                pass
+        self._clear_preedit()
+        self.hide_lookup_table()
+
+    def do_reset(self):
+        """Reset client composition without carrying context to another edit."""
+        self._cancel_typing_assistant(clear_ui=True)
+        self._reset_rime_context()
         if self._rime_session:
             try:
                 self._rime_session.clear_composition()
@@ -721,6 +1337,8 @@ class VoCoTypeEngine(IBus.Engine):
             cls._shared_asr_initializing = True
             cls._shared_asr_init_error = None
             cls._shared_asr_ready.clear()
+            cls._shared_asr_generation += 1
+            generation = cls._shared_asr_generation
 
         def init_asr_shared():
             server = None
@@ -730,17 +1348,29 @@ class VoCoTypeEngine(IBus.Engine):
                 server = FunASRServer()
                 result = server.initialize()
                 if result["success"]:
+                    stale = False
                     with cls._shared_asr_lock:
-                        cls._shared_asr_server = server
-                        cls._shared_asr_ready.set()
-                    logger.info("FunASR共享实例初始化成功")
+                        if cls._shared_asr_generation != generation:
+                            stale = True
+                        else:
+                            cls._shared_asr_server = server
+                            cls._shared_asr_ready.set()
+                    if stale:
+                        logger.info("忽略退出期间完成的旧 FunASR 初始化 generation=%d", generation)
+                        try:
+                            server.cleanup()
+                        except Exception:
+                            logger.debug("清理旧 FunASR 实例失败", exc_info=True)
+                    else:
+                        logger.info("FunASR共享实例初始化成功")
                 else:
                     error_msg = str(result.get("error", "未知错误"))
                     logger.error("FunASR共享实例初始化失败: %s", error_msg)
                     with cls._shared_asr_lock:
-                        cls._shared_asr_server = None
-                        cls._shared_asr_init_error = error_msg
-                        cls._shared_asr_ready.clear()
+                        if cls._shared_asr_generation == generation:
+                            cls._shared_asr_server = None
+                            cls._shared_asr_init_error = error_msg
+                            cls._shared_asr_ready.clear()
                     try:
                         if server is not None:
                             server.cleanup()
@@ -749,9 +1379,10 @@ class VoCoTypeEngine(IBus.Engine):
             except Exception as e:
                 logger.error("FunASR共享实例初始化异常: %s", e)
                 with cls._shared_asr_lock:
-                    cls._shared_asr_server = None
-                    cls._shared_asr_init_error = str(e)
-                    cls._shared_asr_ready.clear()
+                    if cls._shared_asr_generation == generation:
+                        cls._shared_asr_server = None
+                        cls._shared_asr_init_error = str(e)
+                        cls._shared_asr_ready.clear()
                 try:
                     if server is not None:
                         server.cleanup()
@@ -759,7 +1390,8 @@ class VoCoTypeEngine(IBus.Engine):
                     pass
             finally:
                 with cls._shared_asr_lock:
-                    cls._shared_asr_initializing = False
+                    if cls._shared_asr_generation == generation:
+                        cls._shared_asr_initializing = False
 
         # 后台初始化
         threading.Thread(target=init_asr_shared, daemon=True).start()
@@ -769,6 +1401,7 @@ class VoCoTypeEngine(IBus.Engine):
     def shutdown_shared_asr(cls):
         """在进程退出时主动释放共享ASR资源"""
         with cls._shared_asr_lock:
+            cls._shared_asr_generation += 1
             server = cls._shared_asr_server
             cls._shared_asr_server = None
             cls._shared_asr_initializing = False
@@ -783,8 +1416,45 @@ class VoCoTypeEngine(IBus.Engine):
 
     def do_process_key_event(self, keyval, keycode, state):
         """处理按键事件"""
-        # 调试：记录所有按键
         is_release = bool(state & IBus.ModifierType.RELEASE_MASK)
+        keyval_int = int(keyval)
+        suppressed_releases = getattr(
+            self,
+            "_typing_suppressed_release_keyvals",
+            None,
+        )
+        if suppressed_releases is None:
+            suppressed_releases = set()
+            self._typing_suppressed_release_keyvals = suppressed_releases
+        if is_release and keyval_int in suppressed_releases:
+            suppressed_releases.discard(keyval_int)
+            return True
+        if not is_release and getattr(self, "_typing_pending", None) is not None:
+            disallowed = (
+                IBus.ModifierType.SHIFT_MASK
+                | IBus.ModifierType.CONTROL_MASK
+                | IBus.ModifierType.MOD1_MASK
+                | IBus.ModifierType.SUPER_MASK
+                | IBus.ModifierType.MOD4_MASK
+            )
+            if keyval == IBus.KEY_Tab and not bool(state & disallowed):
+                suppressed_releases.add(keyval_int)
+                self._apply_typing_suggestion()
+                return True
+            if keyval == IBus.KEY_Escape and not bool(state & disallowed):
+                suppressed_releases.add(keyval_int)
+                return self._dismiss_typing_suggestion()
+            self._cancel_typing_assistant(clear_ui=True)
+        elif not is_release and (
+            getattr(self, "_typing_timer_id", 0)
+            or getattr(
+                getattr(self, "_typing_assistant_settings", None),
+                "enabled",
+                False,
+            )
+        ):
+            # Any new physical key makes a timer or in-flight AI result stale.
+            self._cancel_typing_assistant(clear_ui=False)
         logger.debug(
             "Key event: keyval=%s, keycode=%s, state=%s, is_release=%s, F9=%s",
             keyval,
@@ -793,20 +1463,35 @@ class VoCoTypeEngine(IBus.Engine):
             is_release,
             self.PTT_KEYVAL,
         )
+        if not is_release:
+            reset_for_key = getattr(self, "_maybe_reset_rime_context_for_key", None)
+            if callable(reset_for_key):
+                reset_for_key(int(keyval), int(state))
 
-        # 检查是否是松开事件
-        is_release = bool(state & IBus.ModifierType.RELEASE_MASK)
-
-        # 处理 F9 键：优先 keyval，其次兼容物理 keycode（Fn 锁/多媒体键场景）
-        is_ptt_key = (keyval == self.PTT_KEYVAL) or (keycode == self.PTT_FALLBACK_KEYCODE)
-
-        # Ctrl+F9: 语音编辑模式
-        # Ctrl+Shift+F9: surrounding text 探针（保留调试能力）
-        disallowed_mods = IBus.ModifierType.MOD1_MASK | IBus.ModifierType.SUPER_MASK | IBus.ModifierType.MOD4_MASK
+        # 保留原有的语音编辑和 surrounding 探针入口。
+        is_ptt_key = (
+            keyval == self.PTT_KEYVAL
+            or keycode == self.PTT_FALLBACK_KEYCODE
+        )
         ctrl_held = bool(state & self.SURROUNDING_PROBE_CTRL_MASK)
         shift_held = bool(state & IBus.ModifierType.SHIFT_MASK)
-        is_ctrl_edit = is_ptt_key and ctrl_held and not shift_held and not (state & disallowed_mods)
-        is_ctrl_probe = is_ptt_key and ctrl_held and shift_held and not (state & disallowed_mods)
+        disallowed_mods = (
+            IBus.ModifierType.MOD1_MASK
+            | IBus.ModifierType.SUPER_MASK
+            | IBus.ModifierType.MOD4_MASK
+        )
+        is_ctrl_edit = (
+            is_ptt_key
+            and ctrl_held
+            and not shift_held
+            and not bool(state & disallowed_mods)
+        )
+        is_ctrl_probe = (
+            is_ptt_key
+            and ctrl_held
+            and shift_held
+            and not bool(state & disallowed_mods)
+        )
 
         if is_ctrl_edit:
             if not is_release:
@@ -820,20 +1505,147 @@ class VoCoTypeEngine(IBus.Engine):
                 self._probe_surrounding_text()
             return True
 
-        if not is_ptt_key:
+        # 点按开关：Alt+1 普通、Alt+2 长句、Alt+3 自动回车、
+        # Alt+4 Ask AI、Alt+5 语音翻译。
+        is_toggle_normal_trigger = self._voice_hotkey_matches(
+            self._normal_record_hotkey,
+            keyval,
+            state,
+        )
+        is_toggle_long_trigger = self._voice_hotkey_matches(
+            self._long_record_hotkey,
+            keyval,
+            state,
+        )
+        is_toggle_submit_trigger = self._voice_hotkey_matches(
+            self._submit_record_hotkey,
+            keyval,
+            state,
+        )
+        is_toggle_ask_trigger = (
+            self._assistant_enabled
+            and self._voice_hotkey_matches(
+                self._ask_record_hotkey,
+                keyval,
+                state,
+            )
+        )
+        is_toggle_translate_trigger = (
+            self._assistant_enabled
+            and self._voice_hotkey_matches(
+                self._translate_record_hotkey,
+                keyval,
+                state,
+            )
+        )
+        is_voice_toggle_trigger = (
+            is_toggle_normal_trigger
+            or is_toggle_long_trigger
+            or is_toggle_submit_trigger
+            or is_toggle_ask_trigger
+            or is_toggle_translate_trigger
+        )
+
+        if (
+            self._is_recording
+            and self._recording_by_toggle
+            and keyval in self._voice_toggle_modifier_keyvals
+        ):
+            self._suppress_voice_toggle_release_until = (
+                time.monotonic() + self.VOICE_TOGGLE_RELEASE_SUPPRESS_SEC
+            )
+            return True
+
+        if not is_release and is_voice_toggle_trigger:
+            self._suppress_voice_toggle_release_until = (
+                time.monotonic() + self.VOICE_TOGGLE_RELEASE_SUPPRESS_SEC
+            )
+            keyval_int = int(keyval)
+            if keyval_int in self._pressed_voice_toggle_keyvals:
+                return True
+            self._pressed_voice_toggle_keyvals.add(keyval_int)
+
+        if is_release and keyval in self._voice_toggle_keyvals:
+            self._pressed_voice_toggle_keyvals.discard(int(keyval))
+
+        if (
+            is_release
+            and time.monotonic() < self._suppress_voice_toggle_release_until
+            and (
+                keyval in self._voice_toggle_keyvals
+                or keyval in self._voice_toggle_modifier_keyvals
+            )
+        ):
+            return True
+
+        if is_release and self._is_recording and self._recording_by_toggle:
+            if (
+                keyval in self._voice_toggle_keyvals
+                or keyval in self._voice_toggle_modifier_keyvals
+            ):
+                return True
+
+        is_trigger_normal = False
+        is_trigger_long = False
+        is_trigger_submit = False
+        is_trigger_ask = False
+        is_trigger_translate = False
+
+        if not is_release:
+            if is_toggle_normal_trigger:
+                is_trigger_normal = True
+            elif is_toggle_long_trigger:
+                is_trigger_long = True
+            elif is_toggle_submit_trigger:
+                is_trigger_submit = True
+            elif is_toggle_ask_trigger:
+                is_trigger_ask = True
+            elif is_toggle_translate_trigger:
+                is_trigger_translate = True
+
+        is_vocotype_action = (
+            is_trigger_normal
+            or is_trigger_long
+            or is_trigger_submit
+            or is_trigger_ask
+            or is_trigger_translate
+            or (
+                is_release
+                and (
+                    is_toggle_normal_trigger
+                    or is_toggle_long_trigger
+                    or is_toggle_submit_trigger
+                    or is_toggle_ask_trigger
+                    or is_toggle_translate_trigger
+                )
+            )
+        )
+
+        if not is_vocotype_action:
             if self._is_ibus_switch_hotkey(keyval, state):
                 return False
             return self._forward_key_to_rime(keyval, keycode, state)
 
         if not is_release:
-            # F9按下 -> 开始录音
-            long_mode = bool(state & IBus.ModifierType.SHIFT_MASK)
-            if not self._is_recording:
-                self._start_recording(long_mode=long_mode)
+            if self._is_recording:
+                self._stop_and_transcribe()
+                self._recording_by_toggle = False
+            else:
+                self._recording_by_toggle = True
+                if is_trigger_ask:
+                    self._start_voice_assistant_recording("ask")
+                elif is_trigger_translate:
+                    self._start_voice_assistant_recording("translate")
+                else:
+                    self._start_recording(
+                        long_mode=is_trigger_long,
+                        auto_submit=is_trigger_submit,
+                    )
+                if not self._is_recording:
+                    self._recording_by_toggle = False
             return True
         else:
-            # F9松开 -> 停止录音并转录
-            if self._is_recording:
+            if self._is_recording and not self._recording_by_toggle:
                 self._stop_and_transcribe()
             return True
 
@@ -858,9 +1670,120 @@ class VoCoTypeEngine(IBus.Engine):
         except Exception as exc:
             logger.debug("更新辅助状态失败: %s", exc)
 
+    def _clear_input_preedit(self) -> None:
+        """Clear only client preedit; external recording state is unaffected."""
+        try:
+            self.update_preedit_text(IBus.Text.new_from_string(""), 0, False)
+        except Exception as exc:
+            logger.debug("清除输入框预编辑状态失败: %s", exc)
+
+    def _show_voice_status(
+        self,
+        summary: str,
+        body: str = "",
+        fallback: str = "",
+        session_id: Optional[int] = None,
+    ) -> bool:
+        """Show recording progress outside the client input widget."""
+        status_session_id = (
+            self._voice_session_id if session_id is None else int(session_id)
+        )
+        controller = getattr(self, "_voice_session_controller", None)
+        if status_session_id != self._voice_session_id:
+            return False
+        if controller is not None and controller.state is not None:
+            if not controller.is_current(status_session_id):
+                return False
+        self._voice_status_generation += 1
+        if controller is not None:
+            controller.transition(
+                status_session_id,
+                controller.phase_for_summary(summary),
+            )
+        self._clear_input_preedit()
+        if self._status_indicator.show(
+            summary,
+            body,
+            session_id=status_session_id,
+            sequence=self._voice_status_generation,
+        ):
+            self._clear_auxiliary_text()
+        else:
+            self._update_auxiliary_status(fallback or summary)
+        return False
+
+    def _run_voice_session_callback(self, session_id: int, callback, *args):
+        """Run a background result only while its recording session is current."""
+        if not self._is_voice_session_current(session_id):
+            logger.debug(
+                "忽略过期语音会话回调: callback=%s session=%s current=%s",
+                getattr(callback, "__name__", repr(callback)),
+                session_id,
+                self._voice_session_id,
+            )
+            return False
+        return callback(*args)
+
+    def _is_voice_session_current(self, session_id: int) -> bool:
+        """Return whether background work still belongs to the live session."""
+        controller = getattr(self, "_voice_session_controller", None)
+        return bool(
+            int(session_id) == self._voice_session_id
+            and (
+                controller is None
+                or controller.is_current(session_id)
+            )
+        )
+
+    def _close_voice_status(self, expected_generation: Optional[int] = None) -> bool:
+        if (
+            expected_generation is not None
+            and int(expected_generation) != self._voice_status_generation
+        ):
+            return False
+        self._voice_status_generation += 1
+        controller = getattr(self, "_voice_session_controller", None)
+        if controller is not None:
+            controller.transition(self._voice_session_id, "idle")
+        self._status_indicator.close(
+            session_id=self._voice_session_id,
+            sequence=self._voice_status_generation,
+        )
+        self._clear_auxiliary_text()
+        self._clear_input_preedit()
+        return False
+
+    def _schedule_voice_status_close(self, timeout_ms: int) -> None:
+        generation = self._voice_status_generation
+        GLib.timeout_add(
+            max(1, int(timeout_ms)),
+            self._close_voice_status,
+            generation,
+        )
+
     def _show_nonintrusive_error(self, error: str, timeout_ms: int = 2000) -> bool:
-        self._update_auxiliary_status(f"❌ {error}")
-        GLib.timeout_add(timeout_ms, self._clear_auxiliary_text)
+        self._show_voice_status(
+            "⚠️ 操作未完成",
+            error,
+            f"⚠️ {error}",
+        )
+        self._schedule_voice_status_close(timeout_ms)
+        return False
+
+    def _show_runtime_error(self, error: str, timeout_ms: int = 2600) -> bool:
+        """Show an engine-level error even when no voice session is current."""
+        self._voice_status_generation += 1
+        summary = "⚠️ 操作未完成"
+        if self._status_indicator.show(
+            summary,
+            error,
+            session_id=self._voice_session_id,
+            sequence=self._voice_status_generation,
+        ):
+            self._clear_auxiliary_text()
+        else:
+            self._update_auxiliary_status(f"⚠️ {error}")
+        GLib.timeout_add(timeout_ms, self._close_voice_status, self._voice_status_generation)
         return False
 
     def _build_edit_env_status(self, snapshot: Optional[SurroundingSnapshot]) -> str:
@@ -928,11 +1851,76 @@ class VoCoTypeEngine(IBus.Engine):
         self._edit_snapshot = snapshot
         self._start_recording(edit_mode=True)
 
+    def _start_voice_assistant_recording(self, mode: str) -> bool:
+        """Start Ask AI or spoken-translation recording."""
+
+        normalized_mode = str(mode or "").strip().lower()
+        if normalized_mode not in {"ask", "translate"}:
+            return False
+        if self._is_recording:
+            return False
+        if not self._assistant_enabled:
+            self._show_nonintrusive_error("AI 助手模式尚未启用")
+            return False
+        if not self._is_engine_active():
+            self._show_nonintrusive_error("当前输入法未激活，已取消 AI 操作")
+            return False
+        if not self._slm_polisher.enabled:
+            self._show_nonintrusive_error("SLM 未启用，无法使用 AI 助手")
+            return False
+
+        snapshot: Optional[SurroundingSnapshot] = None
+        if normalized_mode == "translate":
+            # If the client exposes surrounding text, remember an optional
+            # selection. With a selection Alt+5 translates the selected text;
+            # without one it translates the spoken transcript as before.
+            snapshot, _ = self._capture_surrounding_snapshot()
+            if snapshot is not None and not snapshot.selected_text:
+                snapshot = None
+        elif normalized_mode == "ask":
+            # Selection is optional by default: with one, spoken text is an
+            # instruction for the selection; without one, spoken text is a
+            # direct question and the answer is inserted at the cursor.
+            snapshot, _ = self._capture_surrounding_snapshot()
+            if self._assistant_ask_requires_selection and (
+                snapshot is None or not snapshot.selected_text
+            ):
+                self._show_nonintrusive_error("请先选中文字，再使用 Ask AI")
+                return False
+            if snapshot is not None and not snapshot.selected_text:
+                snapshot = None
+            source_text = snapshot.selected_text if snapshot is not None else ""
+            if source_text and len(source_text) > self._assistant_max_source_chars:
+                self._show_nonintrusive_error(
+                    f"选中文字过长，请控制在 {self._assistant_max_source_chars} 字以内"
+                )
+                return False
+
+        self._assistant_snapshot = snapshot
+        self._start_recording(assistant_mode=normalized_mode)
+        return self._is_recording
+
     def _show_hint(self, text: str, timeout_ms: int = 1600) -> bool:
         """短暂显示提示，不改写输入框正文"""
-        self._update_auxiliary_status(text)
-        GLib.timeout_add(timeout_ms, self._clear_auxiliary_text)
+        self._show_voice_status("✅ 已完成", text, f"✅ {text}")
+        self._schedule_voice_status_close(timeout_ms)
         return False
+
+    @staticmethod
+    def _prepare_ask_request(
+        transcript: str,
+        snapshot: Optional[SurroundingSnapshot],
+    ) -> tuple[str, str, bool]:
+        """Build an Ask AI request for selection editing or direct Q&A."""
+
+        spoken_text = str(transcript or "").strip()
+        if snapshot is not None and snapshot.selected_text:
+            return snapshot.selected_text, spoken_text, True
+        return (
+            spoken_text,
+            "直接回答这个问题。回答应准确、简洁、可以直接插入当前输入框，不要复述问题。",
+            False,
+        )
 
     @staticmethod
     def _parse_count_from_command(cmd: str) -> int:
@@ -968,6 +1956,26 @@ class VoCoTypeEngine(IBus.Engine):
         cmd = re.sub(r"(一下子?|吧)$", "", cmd)
         cmd = re.sub(r"[。！？!?，,；;：:]+$", "", cmd)
         return cmd.strip()
+
+    @staticmethod
+    def _parse_translation_target(command: str) -> str:
+        """Extract an optional target from phrases like “翻译成英文”."""
+
+        normalized = " ".join(str(command or "").strip().split())
+        normalized = re.sub(r"[。！？!?，,；;：:]+$", "", normalized).strip()
+        patterns = (
+            r"^(?:请|帮我|帮忙)?\s*(?:把它|把这段)?\s*翻译(?:一下)?\s*(?:成|为|到)\s*(.+)$",
+            r"^(?:please\s+)?translate\s+to\s+(.+)$",
+        )
+        for pattern in patterns:
+            match = re.match(pattern, normalized, flags=re.IGNORECASE)
+            if not match:
+                continue
+            target = str(match.group(1) or "").strip().strip("“”\"'")
+            target = re.sub(r"(?:语言|版本)$", "", target).strip()
+            if target and len(target) <= 80:
+                return target
+        return ""
 
     def _rewrite_insert_generation_instruction(self, command: str) -> str:
         """将“输入/写一段/生成一段 ...”重写为可执行的编辑指令。"""
@@ -1136,6 +2144,32 @@ class VoCoTypeEngine(IBus.Engine):
 
         sel_start, sel_end = sorted((anchor, cursor))
         selected_text = text[sel_start:sel_end] if sel_end > sel_start else ""
+
+        if lower_cmd in {
+            "重复上一条语音",
+            "输入上一条语音",
+            "粘贴上一条语音",
+            "插入上一条语音",
+            "repeat last dictation",
+        }:
+            previous_dictation = self._dictation_history.latest()
+            if not previous_dictation:
+                return DirectEditResult(
+                    True,
+                    text,
+                    record_history=False,
+                    hint="没有可重复的语音记录",
+                )
+            if sel_end > sel_start:
+                merged = text[:sel_start] + previous_dictation + text[sel_end:]
+            else:
+                merged = text[:cursor] + previous_dictation + text[cursor:]
+            return DirectEditResult(
+                True,
+                merged,
+                record_history=True,
+                hint="已插入上一条语音",
+            )
 
         if lower_cmd in {"撤销", "撤回", "撤销修改", "撤销上一步", "undo"}:
             can_internal_undo = (
@@ -1568,6 +2602,488 @@ class VoCoTypeEngine(IBus.Engine):
             self._show_nonintrusive_error("当前输入框不支持替换文本")
             return False
 
+    def _typing_input_is_sensitive(self) -> bool:
+        purpose = self._input_purpose
+        sensitive_names = ("PASSWORD", "PIN")
+        for name in sensitive_names:
+            value = getattr(IBus.InputPurpose, name, None)
+            if value is not None and purpose == value:
+                return True
+        hints = int(self._input_hints or 0)
+        for name in ("PRIVATE", "HIDDEN_TEXT"):
+            value = getattr(IBus.InputHints, name, None)
+            if value is not None and bool(hints & int(value)):
+                return True
+        terminal = getattr(IBus.InputPurpose, "TERMINAL", None)
+        return bool(
+            self._typing_assistant_settings.skip_terminal
+            and terminal is not None
+            and purpose == terminal
+        )
+
+    def _cancel_typing_assistant(self, *, clear_ui: bool = True) -> None:
+        """Invalidate pending/timer/background typing work without blocking."""
+
+        self._typing_generation += 1
+        timer_id = int(self._typing_timer_id or 0)
+        self._typing_timer_id = 0
+        if timer_id:
+            try:
+                GLib.source_remove(timer_id)
+            except Exception:
+                pass
+        self._typing_pending = None
+        if clear_ui:
+            self._clear_auxiliary_text()
+
+    def _schedule_typing_correction(self, committed_text: str) -> None:
+        settings = self._typing_assistant_settings
+        if (
+            not settings.enabled
+            or not self._slm_polisher.enabled
+            or not self._is_engine_active()
+            or not self._supports_surrounding_text()
+            or self._typing_input_is_sensitive()
+            or getattr(self, "_replace_capability_state", "unknown") == "unsupported"
+        ):
+            return
+
+        self._cancel_typing_assistant(clear_ui=True)
+        generation = self._typing_generation
+        focus_generation = self._focus_generation
+        delay_ms = (
+            settings.punctuation_idle_ms
+            if is_sentence_closing_commit(committed_text)
+            else settings.idle_ms
+        )
+        self._typing_timer_id = GLib.timeout_add(
+            delay_ms,
+            self._begin_typing_correction,
+            generation,
+            focus_generation,
+        )
+
+    def _begin_typing_correction(
+        self,
+        generation: int,
+        focus_generation: int,
+    ) -> bool:
+        self._typing_timer_id = 0
+        settings = self._typing_assistant_settings
+        if (
+            generation != self._typing_generation
+            or focus_generation != self._focus_generation
+            or not self._is_engine_active()
+            or getattr(self, "_replace_capability_state", "unknown") == "unsupported"
+            or self._typing_input_is_sensitive()
+            or self._typing_request_active
+        ):
+            return False
+
+        snapshot, _ = self._capture_surrounding_snapshot()
+        if snapshot is None or snapshot.cursor_pos != snapshot.anchor_pos:
+            return False
+        window = sentence_window_before_cursor(
+            snapshot.text,
+            snapshot.cursor_pos,
+            max_chars=settings.max_chars,
+            max_context_chars=settings.max_context_chars,
+        )
+        if window is None or len(window.text.strip()) < settings.min_chars:
+            return False
+
+        self._typing_request_active = True
+
+        def worker() -> None:
+            try:
+                replacement, metrics = self._slm_polisher.correct_typed_text(
+                    source_text=window.text,
+                    context_before=window.context_before,
+                    context_after=window.context_after,
+                    max_tokens=settings.max_tokens,
+                    max_chars=settings.max_chars,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("实体键盘 AI 纠错失败: %s", exc)
+            else:
+                GLib.idle_add(
+                    self._offer_typing_correction,
+                    generation,
+                    focus_generation,
+                    window,
+                    replacement,
+                    bool(metrics.applied),
+                    str(metrics.reason),
+                )
+            finally:
+                GLib.idle_add(self._finish_typing_request)
+
+        threading.Thread(
+            target=worker,
+            name="vocotype-typing-correction",
+            daemon=True,
+        ).start()
+        return False
+
+    def _finish_typing_request(self) -> bool:
+        self._typing_request_active = False
+        return False
+
+    def _offer_typing_correction(
+        self,
+        generation: int,
+        focus_generation: int,
+        window,
+        replacement: str,
+        applied: bool,
+        reason: str,
+    ) -> bool:
+        if (
+            not applied
+            or generation != self._typing_generation
+            or focus_generation != self._focus_generation
+            or not self._is_engine_active()
+        ):
+            return False
+
+        snapshot, _ = self._capture_surrounding_snapshot()
+        if (
+            snapshot is None
+            or snapshot.text != window.full_text
+            or snapshot.cursor_pos != window.cursor
+            or snapshot.anchor_pos != window.cursor
+            or snapshot.text[window.start : window.end] != window.text
+        ):
+            logger.debug("忽略过期实体键盘纠错结果: reason=text_changed")
+            return False
+
+        suggestion = PendingTypingSuggestion(
+            generation=generation,
+            focus_generation=focus_generation,
+            full_text=window.full_text,
+            cursor=window.cursor,
+            start=window.start,
+            end=window.end,
+            original=window.text,
+            replacement=str(replacement),
+        )
+        self._typing_pending = suggestion
+        preview = suggestion.replacement.replace("\n", " ")
+        if len(preview) > 72:
+            preview = f"{preview[:69]}…"
+        self._update_auxiliary_status(f"✨ {preview}  · Tab 接受 / Esc 忽略")
+        logger.info(
+            "实体键盘纠错建议已就绪: source_len=%d replacement_len=%d reason=%s",
+            len(suggestion.original),
+            len(suggestion.replacement),
+            reason,
+        )
+        return False
+
+    def _dismiss_typing_suggestion(self) -> bool:
+        self._cancel_typing_assistant(clear_ui=True)
+        return True
+
+    def _apply_typing_suggestion(
+        self,
+        suggestion: Optional[PendingTypingSuggestion] = None,
+    ) -> bool:
+        pending = suggestion or self._typing_pending
+        if pending is None:
+            return False
+        if (
+            pending.generation != self._typing_generation
+            or pending.focus_generation != self._focus_generation
+            or not self._is_engine_active()
+            or getattr(self, "_replace_capability_state", "unknown") == "unsupported"
+        ):
+            self._cancel_typing_assistant(clear_ui=True)
+            return False
+
+        snapshot, _ = self._capture_surrounding_snapshot()
+        if (
+            snapshot is None
+            or snapshot.text != pending.full_text
+            or snapshot.cursor_pos != pending.cursor
+            or snapshot.anchor_pos != pending.cursor
+            or snapshot.text[pending.start : pending.end] != pending.original
+        ):
+            self._cancel_typing_assistant(clear_ui=True)
+            return False
+
+        self._typing_pending = None
+        self._clear_auxiliary_text()
+        offset = int(pending.start - pending.cursor)
+        length = int(pending.end - pending.start)
+        delete_requested = False
+        try:
+            self.delete_surrounding_text(offset, length)
+            delete_requested = True
+            # IBus preserves message order for one input context.  Sending the
+            # replacement immediately after the delete keeps this operation in
+            # one main-loop callback, so focus changes or a fast next key can
+            # never leave the user's sentence deleted but unreplaced.
+            self.commit_text(IBus.Text.new_from_string(pending.replacement))
+        except Exception as exc:
+            logger.warning("实体键盘纠错替换失败: %s", exc)
+            if delete_requested:
+                try:
+                    self.commit_text(IBus.Text.new_from_string(pending.original))
+                except Exception:
+                    logger.error("实体键盘纠错恢复原文失败", exc_info=True)
+            self._cancel_typing_assistant(clear_ui=True)
+            return False
+        expected = pending.full_text[: pending.start] + pending.full_text[pending.end :]
+        self._push_undo_state(pending.full_text)
+        self._last_internal_edit_text = (
+            expected[: pending.start]
+            + pending.replacement
+            + expected[pending.start :]
+        )
+        self._last_text_change_source = "typing_correction"
+        self._typing_generation += 1
+        self._reset_rime_context()
+        self._update_auxiliary_status("✓ 已修正 · Ctrl+Z 可撤销")
+        GLib.timeout_add(1200, self._clear_auxiliary_text)
+        logger.info(
+            "实体键盘纠错已应用: source_len=%d replacement_len=%d",
+            len(pending.original),
+            len(pending.replacement),
+        )
+        return True
+
+    def _reset_rime_context(self) -> None:
+        self._rime_previous_code = ""
+        self._rime_previous_commit = ""
+        self._rime_previous_commit_at = 0.0
+        self._rime_shadow_code = ""
+        self._rime_display_order = ()
+        self._rime_display_cursor = 0
+        self._rime_select_keys = "1234567890"
+        shadow = self._rime_context_session
+        if shadow is not None:
+            try:
+                shadow.clear_composition()
+            except Exception:
+                pass
+
+    def _maybe_reset_rime_context_for_key(self, keyval: int, state: int) -> None:
+        if not self._rime_previous_commit:
+            return
+        if ord("a") <= keyval <= ord("z") or ord("A") <= keyval <= ord("Z"):
+            return
+        if keyval == ord("'"):
+            return
+        if self._rime_display_order:
+            selection_keyvals = {ord(char) for char in self._rime_select_keys}
+            if keyval in selection_keyvals or keyval in {
+                int(IBus.KEY_space),
+                int(IBus.KEY_Up),
+                int(IBus.KEY_Down),
+                int(IBus.KEY_Page_Up),
+                int(IBus.KEY_Page_Down),
+            }:
+                return
+        self._reset_rime_context()
+
+    def _rime_context_is_adjacent(self) -> bool:
+        if not self._supports_surrounding_text():
+            return True
+        try:
+            text_obj, cursor, anchor = self.get_surrounding_text()
+            text = text_obj.get_text() if text_obj else ""
+            safe_cursor = max(0, min(int(cursor), len(text)))
+            return bool(
+                int(anchor) == int(cursor)
+                and text[:safe_cursor].endswith(self._rime_previous_commit)
+            )
+        except Exception:
+            # Some clients advertise surrounding text but answer too late.
+            # TTL + key-boundary resets still prevent long-lived stale state.
+            return True
+
+    def _destroy_rime_context_session(self) -> None:
+        shadow = self._rime_context_session
+        self._rime_context_session = None
+        self._reset_rime_context()
+        if shadow is None:
+            return
+        session_id = getattr(shadow, "id", None)
+        try:
+            shadow.clear_composition()
+        except Exception:
+            pass
+        if session_id is not None:
+            with self._session_lock:
+                self._active_sessions.discard(session_id)
+
+    def _ensure_rime_context_session(self):
+        if not self._rime_contextual_enabled or self._rime_session is None:
+            return None
+        if self._rime_context_session is not None:
+            return self._rime_context_session
+        api = None
+        session_id = None
+        try:
+            from pyrime.session import Session
+
+            api = self._rime_session.api
+            session_id = api.create_session()
+            if not session_id:
+                return None
+            shadow = Session(
+                traits=self._rime_session.traits,
+                api=api,
+                id=session_id,
+            )
+            shadow.select_schema(self._rime_profile.schema)
+            self._rime_context_session = shadow
+            with self._session_lock:
+                self._active_sessions.add(session_id)
+            return shadow
+        except Exception as exc:
+            logger.debug("创建 Rime 上下文候选会话失败: %s", exc)
+            if api is not None and session_id:
+                try:
+                    api.destroy_session(session_id)
+                except Exception:
+                    pass
+            return None
+
+    def _remember_rime_commit(self, raw_code: str, committed_text: str) -> None:
+        code = normalize_rime_preedit(raw_code)
+        text = str(committed_text or "")
+        max_chars = self._rime_context_max_previous_chars
+        if (
+            not self._rime_contextual_enabled
+            or not code
+            or len(code) > self._rime_context_max_code_chars
+            or not 1 <= len(text) <= max_chars
+            or re.fullmatch(r"[\u3400-\u9fff]+", text) is None
+        ):
+            self._reset_rime_context()
+            return
+        self._rime_previous_code = code
+        self._rime_previous_commit = text
+        self._rime_previous_commit_at = time.monotonic()
+        self._rime_shadow_code = ""
+        self._rime_display_order = ()
+        self._rime_display_cursor = 0
+        shadow = self._rime_context_session
+        if shadow is not None:
+            try:
+                shadow.clear_composition()
+            except Exception:
+                pass
+
+    def _contextual_rime_order(self, context) -> tuple[int, ...]:
+        menu = getattr(context, "menu", None)
+        candidates = list(getattr(menu, "candidates", []) or [])
+        identity = tuple(range(len(candidates)))
+        self._rime_display_order = identity
+        if (
+            not self._rime_contextual_enabled
+            or not self._rime_previous_code
+            or not self._rime_previous_commit
+            or len(candidates) < 2
+        ):
+            return identity
+        if (
+            time.monotonic() - self._rime_previous_commit_at
+            > self._rime_context_ttl_seconds
+            or not self._rime_context_is_adjacent()
+        ):
+            self._reset_rime_context()
+            return identity
+
+        composition = getattr(context, "composition", None)
+        current_code = normalize_rime_preedit(
+            getattr(composition, "preedit", "") if composition else ""
+        )
+        combined_code = f"{self._rime_previous_code}{current_code}"
+        if (
+            not current_code
+            or len(combined_code) > self._rime_context_max_code_chars
+        ):
+            return identity
+
+        shadow = self._ensure_rime_context_session()
+        if shadow is None:
+            return identity
+        try:
+            if not combined_code.startswith(self._rime_shadow_code):
+                shadow.clear_composition()
+                self._rime_shadow_code = ""
+            for char in combined_code[len(self._rime_shadow_code) :]:
+                shadow.process_key(ord(char), 0)
+            self._rime_shadow_code = combined_code
+            shadow_context = shadow.get_context()
+            shadow_menu = getattr(shadow_context, "menu", None)
+            combined_candidates = [
+                item.text
+                for item in list(getattr(shadow_menu, "candidates", []) or [])[:12]
+            ]
+            order = contextual_candidate_order(
+                self._rime_previous_commit,
+                combined_candidates,
+                [item.text for item in candidates],
+            )
+            self._rime_display_order = order
+            if order != identity:
+                logger.debug(
+                    "Rime 上下文候选提升: original_index=%d candidate_count=%d",
+                    order[0],
+                    len(order),
+                )
+            return order
+        except Exception as exc:
+            logger.debug("Rime 上下文候选查询失败: %s", exc)
+            self._rime_shadow_code = ""
+            try:
+                shadow.clear_composition()
+            except Exception:
+                pass
+            return identity
+
+    def _map_rime_selection_key(self, keyval: int) -> int:
+        order = self._rime_display_order
+        if not order:
+            return int(keyval)
+        if keyval == IBus.KEY_space:
+            display_index = int(self._rime_display_cursor)
+        else:
+            try:
+                display_index = self._rime_select_keys.index(chr(int(keyval)))
+            except (ValueError, OverflowError):
+                return int(keyval)
+        if display_index >= len(order):
+            return int(keyval)
+        original_index = int(order[display_index])
+        if original_index >= len(self._rime_select_keys):
+            return int(keyval)
+        if keyval == IBus.KEY_space and original_index == 0:
+            return int(keyval)
+        return ord(self._rime_select_keys[original_index])
+
+    def _move_rime_display_cursor(self, keyval: int) -> bool:
+        order = self._rime_display_order
+        if len(order) < 2 or order == tuple(range(len(order))):
+            return False
+        if keyval == IBus.KEY_Down:
+            delta = 1
+        elif keyval == IBus.KEY_Up:
+            delta = -1
+        else:
+            return False
+        self._rime_display_cursor = max(
+            0,
+            min(len(order) - 1, self._rime_display_cursor + delta),
+        )
+        context = self._rime_session.get_context() if self._rime_session else None
+        if context is not None:
+            self._update_rime_ui(context)
+        return True
+
     def _forward_key_to_rime(self, keyval, keycode, state) -> bool:
         """将按键事件转发给 Rime（使用 pyrime）"""
         if not self._rime_enabled:
@@ -1599,9 +3115,32 @@ class VoCoTypeEngine(IBus.Engine):
             if state & IBus.ModifierType.MOD1_MASK:
                 rime_mask |= 1 << 3  # kAltMask
 
-            # 处理按键
-            handled = self._rime_session.process_key(keyval, rime_mask)
-            logger.info("Rime process_key: keyval=%s mask=%s handled=%s", keyval, rime_mask, handled)
+            if rime_mask == 0 and self._move_rime_display_cursor(int(keyval)):
+                return True
+
+            before_context = self._rime_session.get_context()
+            before_composition = getattr(before_context, "composition", None)
+            raw_preedit = (
+                getattr(before_composition, "preedit", "")
+                if before_composition is not None
+                else ""
+            )
+            mapped_keyval = (
+                self._map_rime_selection_key(int(keyval))
+                if rime_mask == 0
+                else int(keyval)
+            )
+
+            # 处理按键。显示候选若被上下文重排，空格/数字键会映射回
+            # Rime 原始候选索引，确保“看到的第一项”就是实际上屏项。
+            handled = self._rime_session.process_key(mapped_keyval, rime_mask)
+            logger.debug(
+                "Rime process_key: keyval=%s mapped=%s mask=%s handled=%s",
+                keyval,
+                mapped_keyval,
+                rime_mask,
+                handled,
+            )
 
             # 检查是否有提交的文本
             commit = self._rime_session.get_commit()
@@ -1609,7 +3148,9 @@ class VoCoTypeEngine(IBus.Engine):
                 self._clear_preedit()
                 self.hide_lookup_table()
                 self.commit_text(IBus.Text.new_from_string(commit.text))
-                logger.info("Rime 提交文本: %s", commit.text)
+                logger.info("Rime 提交文本: len=%d", len(commit.text))
+                self._remember_rime_commit(raw_preedit, commit.text)
+                self._schedule_typing_correction(commit.text)
 
             # 更新预编辑和候选词
             context = self._rime_session.get_context()
@@ -1650,6 +3191,8 @@ class VoCoTypeEngine(IBus.Engine):
             # 更新候选词列表
             menu = getattr(context, "menu", None)
             if not menu or not getattr(menu, "candidates", None):
+                self._rime_display_order = ()
+                self._rime_display_cursor = 0
                 self.hide_lookup_table()
                 return
 
@@ -1657,26 +3200,51 @@ class VoCoTypeEngine(IBus.Engine):
                         len(menu.candidates),
                         menu.page_size, menu.highlighted_candidate_index)
             if menu.candidates:
+                previous_order = self._rime_display_order
+                select_keys = str(getattr(menu, "select_keys", "") or "1234567890")
+                self._rime_select_keys = select_keys
+                order = self._contextual_rime_order(context)
+                identity = tuple(range(len(order)))
+                if order != previous_order:
+                    self._rime_display_cursor = (
+                        0 if order != identity else int(menu.highlighted_candidate_index)
+                    )
+                elif order == identity:
+                    self._rime_display_cursor = int(menu.highlighted_candidate_index)
+                self._rime_display_cursor = max(
+                    0,
+                    min(len(order) - 1, int(self._rime_display_cursor)),
+                )
                 lookup_table = IBus.LookupTable.new(
                     page_size=menu.page_size,
-                    cursor_pos=menu.highlighted_candidate_index,
+                    cursor_pos=self._rime_display_cursor,
                     cursor_visible=True,
                     round=False
                 )
 
-                for i, candidate in enumerate(menu.candidates):
+                for display_index, original_index in enumerate(order):
+                    candidate = menu.candidates[original_index]
                     text = candidate.text
                     if candidate.comment:
                         text = f"{text} {candidate.comment}"
                     lookup_table.append_candidate(IBus.Text.new_from_string(text))
-                    logger.debug("  候选 %d: %s", i, text)
+                    logger.debug(
+                        "  候选 display=%d original=%d len=%d",
+                        display_index,
+                        original_index,
+                        len(text),
+                    )
 
                 self.update_lookup_table(lookup_table, True)
                 logger.debug("update_lookup_table called with %d candidates", len(menu.candidates))
             else:
+                self._rime_display_order = ()
+                self._rime_display_cursor = 0
                 self.hide_lookup_table()
 
         except Exception as exc:
+            self._rime_display_order = ()
+            self._rime_display_cursor = 0
             logger.warning("更新 Rime UI 失败: %s", exc)
 
     def _is_ibus_switch_hotkey(self, keyval, state) -> bool:
@@ -1690,9 +3258,81 @@ class VoCoTypeEngine(IBus.Engine):
             return True
         return False
 
-    def _start_recording(self, long_mode: bool = False, edit_mode: bool = False):
+    def _stop_audio_capture(self, timeout: float = 1.0) -> bool:
+        """Stop one capture generation without allowing it to leak into the next."""
+        self._stop_event.set()
+        capture_stop_event = self._capture_stop_event
+        if capture_stop_event is not None:
+            capture_stop_event.set()
+        audio_queue = getattr(self, "_audio_queue", None)
+        if audio_queue is not None:
+            try:
+                # Wake a capture thread blocked in Queue.get immediately.  The
+                # old 100ms polling timeout was visible as avoidable lag after
+                # pressing Alt+1/2/3 to stop.
+                audio_queue.put_nowait(_CAPTURE_WAKEUP)
+            except queue.Full:
+                # A full queue already guarantees Queue.get can return.
+                pass
+
+        if self._stream:
+            try:
+                self._stream.stop()
+                self._stream.close()
+            except Exception:
+                logger.debug("关闭音频流失败", exc_info=True)
+            self._stream = None
+
+        thread = self._capture_thread
+        if thread is None:
+            self._capture_stop_event = None
+            self._endpoint_detector = None
+            return True
+        if thread is threading.current_thread():
+            logger.warning("录音线程尝试等待自身，保留线程引用避免新会话串音")
+            return False
+        thread.join(timeout=max(0.1, float(timeout)))
+        if thread.is_alive():
+            logger.error("录音采集线程未能在 %.1f 秒内退出，阻止下一次录音", timeout)
+            return False
+        self._capture_thread = None
+        self._capture_stop_event = None
+        self._endpoint_detector = None
+        return True
+
+    def _auto_stop_voice_session(self, session_id: int, reason: str) -> bool:
+        """Stop one current toggle session after local endpoint detection."""
+        if int(session_id) != self._voice_session_id or not self._is_recording:
+            return False
+        if not self._recording_by_toggle:
+            return False
+        logger.info("检测到语音结束，自动停止录音: reason=%s", reason)
+        self._stop_and_transcribe()
+        return False
+
+    def _release_slm_for_session(self, session_id: int) -> None:
+        """Release SLM only if the worker still belongs to this session."""
+        if int(session_id) != self._voice_session_id:
+            logger.debug(
+                "跳过旧会话 SLM release: session=%s current=%s",
+                session_id,
+                self._voice_session_id,
+            )
+            return
+        self._slm_polisher.release()
+
+    def _start_recording(
+        self,
+        long_mode: bool = False,
+        edit_mode: bool = False,
+        auto_submit: bool = False,
+        assistant_mode: str = "",
+    ):
         """开始录音"""
         if self._is_recording:
+            return
+        if self._capture_thread is not None and self._capture_thread.is_alive():
+            self._show_runtime_error("上一段录音仍在收尾，请稍后再试")
             return
 
         try:
@@ -1701,8 +3341,36 @@ class VoCoTypeEngine(IBus.Engine):
             self._is_recording = True
             self._recording_long_mode = long_mode
             self._recording_edit_mode = edit_mode
+            self._recording_auto_submit = auto_submit
+            self._recording_assistant_mode = str(assistant_mode or "").strip().lower()
+            self._recording_workflow = (
+                self._workflow_manager.resolve(self._get_active_window_context())
+                if long_mode and self._workflow_manager.enabled
+                else WorkflowDecision()
+            )
+            self._recording_focus_generation = self._focus_generation
+            if self._recording_assistant_mode:
+                session_mode = self._recording_assistant_mode
+            elif edit_mode:
+                session_mode = "edit"
+            elif long_mode:
+                session_mode = "long"
+            elif auto_submit:
+                session_mode = "submit"
+            else:
+                session_mode = "normal"
+            session = self._voice_session_controller.start(
+                session_mode,
+                self._recording_focus_generation,
+            )
+            self._voice_session_id = session.session_id
             self._audio_frames.clear()
             self._stop_event.clear()
+            capture_stop_event = threading.Event()
+            self._capture_stop_event = capture_stop_event
+            self._audio_callback_status_count = 0
+            self._audio_input_overflow_count = 0
+            self._audio_queue_dropped_blocks = 0
 
             # 清空队列
             while not self._audio_queue.empty():
@@ -1712,70 +3380,220 @@ class VoCoTypeEngine(IBus.Engine):
                     break
 
             device = self._resolve_input_device(sd)
-            sample_rate = self._resolve_sample_rate(sd, device, CONFIGURED_SAMPLE_RATE)
-            self._native_sample_rate = sample_rate
-            block_size = int(sample_rate * BLOCK_MS / 1000)
+            device_decision = self._input_device_decision
+            if not device_decision.available:
+                raise RuntimeError(device_decision.message)
 
             def audio_callback(indata, frame_count, time_info, status):
+                if capture_stop_event.is_set():
+                    return
                 if status:
-                    logger.warning(f"音频状态: {status}")
+                    self._audio_callback_status_count += 1
+                    if bool(getattr(status, "input_overflow", False)):
+                        self._audio_input_overflow_count += 1
                 try:
                     self._audio_queue.put_nowait(indata.copy())
                 except queue.Full:
-                    pass
+                    self._audio_queue_dropped_blocks += 1
 
-            # 创建音频流
-            self._stream = sd.InputStream(
-                samplerate=sample_rate,
-                blocksize=block_size,
-                device=device,
-                channels=1,
-                dtype='int16',
-                callback=audio_callback,
+            # 真正打开流时仍可能因蓝牙断开、权限或 PortAudio
+            # 瞬时状态而失败；这里才是最终的运行时回退边界。
+            (
+                self._stream,
+                sample_rate,
+                _device_name,
+                device_decision,
+            ) = self._open_input_stream_with_fallback(
+                sd,
+                device_decision,
+                audio_callback,
             )
-            self._stream.start()
+            self._input_device_decision = device_decision
+            self._native_sample_rate = sample_rate
+            self._endpoint_detector = (
+                VoiceEndpointDetector(sample_rate, self._endpoint_settings)
+                if self._recording_by_toggle and self._endpoint_settings.enabled
+                else None
+            )
 
             # 启动采集线程
             def capture_loop():
-                while not self._stop_event.is_set():
+                while not capture_stop_event.is_set():
                     try:
                         frame = self._audio_queue.get(timeout=0.1)
+                        if frame is _CAPTURE_WAKEUP or capture_stop_event.is_set():
+                            break
                         self._audio_frames.append(frame)
+                        detector = self._endpoint_detector
+                        if detector is not None:
+                            decision = detector.feed(frame)
+                            if decision.should_stop:
+                                GLib.idle_add(
+                                    self._auto_stop_voice_session,
+                                    session.session_id,
+                                    decision.reason,
+                                )
+                                # Schedule at most once.  The main loop owns
+                                # stopping/closing the PortAudio stream.
+                                self._endpoint_detector = None
                     except queue.Empty:
                         continue
 
             self._capture_thread = threading.Thread(target=capture_loop, daemon=True)
             self._capture_thread.start()
 
+            def recording_detail(text: str) -> str:
+                if not device_decision.fallback_used:
+                    return text
+                return f"{text}\n⚠ {device_decision.message}"
+
             # 显示录音状态
-            if edit_mode:
-                self._update_auxiliary_status(self._build_edit_env_status(self._edit_snapshot))
+            if self._recording_assistant_mode == "ask":
+                selected_len = len(
+                    self._assistant_snapshot.selected_text
+                    if self._assistant_snapshot is not None
+                    else ""
+                )
+                self._show_voice_status(
+                    "✨ 正在录音 · Ask AI",
+                    (
+                        recording_detail(f"再按 Alt+4 停止 · 处理已选中的 {selected_len} 个字符")
+                        if selected_len
+                        else recording_detail("再按 Alt+4 停止 · 直接向 AI 提问")
+                    ),
+                    "✨ Ask AI 录音中",
+                )
+                self._slm_polisher.prewarm(long_mode=True)
+            elif self._recording_assistant_mode == "translate":
+                selected_len = len(
+                    self._assistant_snapshot.selected_text
+                    if self._assistant_snapshot is not None
+                    else ""
+                )
+                self._show_voice_status(
+                    "🌐 正在录音 · 语音翻译",
+                    (
+                        recording_detail(
+                            f"再按 Alt+5 停止 · 将选中 {selected_len} 字翻译为 "
+                            f"{self._assistant_translation_target}"
+                        )
+                        if selected_len
+                        else recording_detail(
+                            f"再按 Alt+5 停止 · 翻译为 {self._assistant_translation_target}"
+                        )
+                    ),
+                    "🌐 翻译录音中",
+                )
+                self._slm_polisher.prewarm(long_mode=True)
+            elif edit_mode:
+                edit_status = self._build_edit_env_status(self._edit_snapshot)
+                self._show_voice_status(
+                    "🎙️ 正在录音 · 语音编辑",
+                    recording_detail("松开 Ctrl+F9 后执行编辑指令"),
+                    edit_status,
+                )
                 # 编辑模式也可能调用本地 SLM，录音期间预热减少松键后等待。
                 self._slm_polisher.prewarm(long_mode=True)
             elif long_mode:
-                self._update_preedit("🎤 录音中(长句)...")
+                self._show_voice_status(
+                    "🎙️ 正在录音 · 长句润色",
+                    recording_detail(
+                        "说完自动停止，也可再按 Alt+2 结束并润色"
+                        if self._endpoint_detector is not None
+                        else "再按 Alt+2 停止，识别后自动润色"
+                    ),
+                    "🎤 录音中（长句）",
+                )
                 # 录音期间并行预加载本地一次性 SLM，减少松键后的等待时间
                 self._slm_polisher.prewarm(long_mode=True)
+            elif auto_submit:
+                self._show_voice_status(
+                    "🎙️ 正在录音 · 自动发送",
+                    recording_detail(
+                        "说完自动停止，也可再按 Alt+3 结束并发送"
+                        if self._endpoint_detector is not None
+                        else "再按 Alt+3 停止，识别后自动回车"
+                    ),
+                    "🎤 录音中（自动发送）",
+                )
             else:
-                self._update_preedit("🎤 录音中...")
-            if edit_mode:
-                mode_name = "edit"
-            elif long_mode:
-                mode_name = "long"
-            else:
-                mode_name = "normal"
+                self._show_voice_status(
+                    "🎙️ 正在录音",
+                    recording_detail(
+                        "说完自动停止，也可再按 Alt+1 结束"
+                        if self._endpoint_detector is not None
+                        else "再按 Alt+1 停止并输入文字"
+                    ),
+                    "🎤 录音中",
+                )
+            mode_name = session.mode
             logger.info("开始录音 mode=%s", mode_name)
+            if self._recording_workflow.name != "default":
+                logger.info(
+                    "录音工作流: name=%s profile=%s glossary_count=%d",
+                    self._recording_workflow.name,
+                    self._recording_workflow.prompt_profile or "default",
+                    len(self._recording_workflow.glossary),
+                )
 
             # 确保ASR已初始化
             self._ensure_asr_ready()
 
         except Exception as e:
             logger.error(f"启动录音失败: {e}")
+            if self._capture_thread is None:
+                self._capture_stop_event = None
+            self._endpoint_detector = None
             self._is_recording = False
             self._recording_long_mode = False
             self._recording_edit_mode = False
-            self._update_preedit(f"❌ 录音失败: {e}")
-            GLib.timeout_add(2000, self._clear_preedit)
+            self._recording_auto_submit = False
+            self._recording_assistant_mode = ""
+            self._recording_by_toggle = False
+            self._recording_workflow = WorkflowDecision()
+            self._assistant_snapshot = None
+            self._show_error(f"录音失败: {e}")
+
+    def _log_audio_capture_health(self) -> None:
+        if self._audio_callback_status_count or self._audio_queue_dropped_blocks:
+            logger.warning(
+                "录音期间音频缓冲异常: callback_status=%d input_overflow=%d queue_dropped=%d",
+                self._audio_callback_status_count,
+                self._audio_input_overflow_count,
+                self._audio_queue_dropped_blocks,
+            )
+
+    def _record_latency_sample(
+        self,
+        mode: str,
+        *,
+        capture_ms: float,
+        prepare_ms: float,
+        asr_wait_ms: float,
+        asr_ms: float,
+        slm_ms: float,
+        delivery_ms: float,
+        total_ms: float,
+        outcome: str,
+    ) -> None:
+        """Record numeric pipeline timings without touching the hot key path."""
+        metrics = getattr(self, "_latency_metrics", None)
+        if metrics is None:
+            return
+        try:
+            metrics.record(
+                mode,
+                capture_ms=capture_ms,
+                prepare_ms=prepare_ms,
+                asr_wait_ms=asr_wait_ms,
+                asr_ms=asr_ms,
+                slm_ms=slm_ms,
+                delivery_ms=delivery_ms,
+                total_ms=total_ms,
+                outcome=outcome,
+            )
+        except Exception:
+            logger.debug("记录语音延迟指标失败", exc_info=True)
 
     def _stop_recording(self):
         """停止录音（不转录）"""
@@ -1784,28 +3602,30 @@ class VoCoTypeEngine(IBus.Engine):
 
         long_mode = self._recording_long_mode
         edit_mode = self._recording_edit_mode
-        self._stop_event.set()
+        assistant_mode = self._recording_assistant_mode
+        recording_session_id = self._voice_session_id
+        capture_stopped = self._stop_audio_capture()
 
-        if self._stream:
-            try:
-                self._stream.stop()
-                self._stream.close()
-            except:
-                pass
-            self._stream = None
-
-        if self._capture_thread:
-            self._capture_thread.join(timeout=1.0)
-            self._capture_thread = None
+        self._log_audio_capture_health()
 
         self._is_recording = False
         self._recording_long_mode = False
         self._recording_edit_mode = False
-        self._clear_preedit()
-        if long_mode or edit_mode:
-            self._slm_polisher.release()
+        self._recording_auto_submit = False
+        self._recording_assistant_mode = ""
+        self._recording_by_toggle = False
+        self._recording_workflow = WorkflowDecision()
+        self._close_voice_status()
+        if long_mode or edit_mode or assistant_mode:
+            self._release_slm_for_session(recording_session_id)
         if edit_mode:
             self._edit_snapshot = None
+        if assistant_mode:
+            self._assistant_snapshot = None
+        if not capture_stopped:
+            self._audio_frames.clear()
+            self._show_runtime_error("录音线程未能及时停止，请稍后重试")
+            return
         logger.info("录音已停止")
 
     def _stop_and_transcribe(self):
@@ -1815,74 +3635,172 @@ class VoCoTypeEngine(IBus.Engine):
 
         long_mode = self._recording_long_mode
         edit_mode = self._recording_edit_mode
+        auto_submit = self._recording_auto_submit
+        assistant_mode = self._recording_assistant_mode
+        recording_workflow = self._recording_workflow
+        recording_focus_generation = self._recording_focus_generation
+        recording_session_id = self._voice_session_id
         edit_snapshot = self._edit_snapshot if edit_mode else None
+        assistant_snapshot = (
+            self._assistant_snapshot
+            if assistant_mode in {"ask", "translate"}
+            else None
+        )
+        if assistant_mode:
+            mode_name = assistant_mode
+        elif edit_mode:
+            mode_name = "edit"
+        elif long_mode:
+            mode_name = "long"
+        elif auto_submit:
+            mode_name = "submit"
+        else:
+            mode_name = "normal"
 
         # 停止录音
-        self._stop_event.set()
+        def idle(callback, *args):
+            return GLib.idle_add(
+                self._run_voice_session_callback,
+                recording_session_id,
+                callback,
+                *args,
+            )
 
-        if self._stream:
-            try:
-                self._stream.stop()
-                self._stream.close()
-            except:
-                pass
-            self._stream = None
+        capture_stop_started = time.perf_counter()
+        capture_stopped = self._stop_audio_capture()
+        capture_ms = (time.perf_counter() - capture_stop_started) * 1000.0
 
-        if self._capture_thread:
-            self._capture_thread.join(timeout=1.0)
-            self._capture_thread = None
+        def record_early(outcome: str) -> None:
+            self._record_latency_sample(
+                mode_name,
+                capture_ms=capture_ms,
+                prepare_ms=0.0,
+                asr_wait_ms=0.0,
+                asr_ms=0.0,
+                slm_ms=0.0,
+                delivery_ms=0.0,
+                total_ms=(time.perf_counter() - capture_stop_started) * 1000.0,
+                outcome=outcome,
+            )
+
+        self._log_audio_capture_health()
 
         self._is_recording = False
         self._recording_long_mode = False
         self._recording_edit_mode = False
+        self._recording_auto_submit = False
+        self._recording_assistant_mode = ""
+        self._recording_by_toggle = False
+        self._recording_workflow = WorkflowDecision()
         self._edit_snapshot = None
+        self._assistant_snapshot = None
 
-        if edit_mode and not self._is_engine_active():
-            self._clear_preedit()
-            self._show_nonintrusive_error("当前输入法已非活动状态，已取消编辑")
-            if long_mode or edit_mode:
-                self._slm_polisher.release()
+        if not capture_stopped:
+            self._audio_frames.clear()
+            self._voice_session_controller.transition(recording_session_id, "error")
+            self._show_runtime_error("录音线程未能及时停止，请稍后重试")
+            if long_mode or edit_mode or assistant_mode:
+                self._release_slm_for_session(recording_session_id)
+            record_early("capture_stop_failed")
+            return
+
+        if (edit_mode or assistant_mode) and not self._is_engine_active():
+            self._show_nonintrusive_error("当前输入法已非活动状态，已取消 AI 操作")
+            if long_mode or edit_mode or assistant_mode:
+                self._release_slm_for_session(recording_session_id)
+            record_early("focus_changed")
             return
 
         # 检查是否有音频数据
         if not self._audio_frames:
-            self._clear_preedit()
-            if long_mode or edit_mode:
-                self._slm_polisher.release()
+            if long_mode or edit_mode or assistant_mode:
+                self._release_slm_for_session(recording_session_id)
+            self._show_nonintrusive_error("没有录到声音，请重试", 2200)
+            record_early("no_audio")
             return
 
         # 合并音频
         audio_data = np.concatenate(self._audio_frames).flatten()
         self._audio_frames.clear()
 
+        has_signal, audio_rms, audio_peak = self._audio_has_signal(audio_data)
+        logger.info(
+            "录音电平: rms=%.2f peak=%d native_sample_rate=%d",
+            audio_rms,
+            audio_peak,
+            self._native_sample_rate,
+        )
+        if not has_signal:
+            if long_mode or edit_mode or assistant_mode:
+                self._release_slm_for_session(recording_session_id)
+            idle(
+                self._show_nonintrusive_error,
+                "没有检测到有效麦克风声音，请检查系统输入设备和音量",
+                3500,
+            )
+            record_early("no_signal")
+            return
+
         duration = len(audio_data) / self._native_sample_rate
-        if edit_mode:
-            mode_name = "edit"
-        elif long_mode:
-            mode_name = "long"
-        else:
-            mode_name = "normal"
         logger.info("录音完成，时长: %.2f秒, mode=%s", duration, mode_name)
 
         # 检查是否太短
         if duration < 0.3:
-            self._clear_preedit()
-            if long_mode or edit_mode:
-                self._slm_polisher.release()
+            if long_mode or edit_mode or assistant_mode:
+                self._release_slm_for_session(recording_session_id)
+            self._show_nonintrusive_error("录音时间太短，请再说一次", 2200)
+            record_early("too_short")
             return
 
         # 显示识别中状态
-        if edit_mode:
-            self._update_auxiliary_status("⏳ 识别编辑指令中...")
+        if assistant_mode == "ask":
+            self._show_voice_status(
+                "⏳ 正在识别 Ask AI 指令",
+                "随后将处理选中的文字",
+                "⏳ Ask AI 识别中",
+            )
+        elif assistant_mode == "translate":
+            self._show_voice_status(
+                "⏳ 正在识别待翻译语音",
+                f"随后翻译为 {self._assistant_translation_target}",
+                "⏳ 翻译识别中",
+            )
+        elif edit_mode:
+            self._show_voice_status(
+                "⏳ 正在识别编辑指令",
+                "识别完成后执行语音编辑",
+                "⏳ 识别编辑指令中",
+            )
         elif long_mode:
-            self._update_preedit("⏳ 识别+润色中...")
+            self._show_voice_status(
+                "⏳ 正在识别长句",
+                "随后将自动润色",
+                "⏳ 识别+润色中",
+            )
+        elif auto_submit:
+            self._show_voice_status(
+                "⏳ 正在识别 · 自动发送",
+                "文字上屏后将自动回车",
+                "⏳ 识别中（自动发送）",
+            )
         else:
-            self._update_preedit("⏳ 识别中...")
+            self._show_voice_status(
+                "⏳ 正在识别语音",
+                "识别完成后自动输入文字",
+                "⏳ 识别中",
+            )
 
         # 在后台线程中转录
         def do_transcribe():
+            prepare_ms = 0.0
+            asr_wait_ms = 0.0
+            asr_ms = 0.0
+            slm_ms = 0.0
+            delivery_ms = 0.0
+            outcome = "error"
             try:
                 # 重采样
+                prepare_started = time.perf_counter()
                 audio_16k = resample_audio(audio_data, self._native_sample_rate, SAMPLE_RATE)
 
                 # 写入临时文件
@@ -1890,20 +3808,26 @@ class VoCoTypeEngine(IBus.Engine):
                     temp_path = f.name
                     from app.wave_writer import write_wav
                     write_wav(Path(temp_path), audio_16k.tobytes(), SAMPLE_RATE)
+                prepare_ms = (time.perf_counter() - prepare_started) * 1000.0
 
                 try:
                     # 等待共享ASR就绪
                     cls = type(self)
-                    if not cls._shared_asr_ready.wait(timeout=30):
+                    asr_wait_started = time.perf_counter()
+                    asr_ready = cls._shared_asr_ready.wait(timeout=30)
+                    asr_wait_ms = (time.perf_counter() - asr_wait_started) * 1000.0
+                    if not asr_ready:
                         with cls._shared_asr_lock:
                             err = cls._shared_asr_init_error or "ASR未就绪"
-                        GLib.idle_add(self._show_error, err)
+                        outcome = "asr_not_ready"
+                        idle(self._show_error, err)
                         return
 
                     with cls._shared_asr_lock:
                         asr_server = cls._shared_asr_server
                     if asr_server is None:
-                        GLib.idle_add(self._show_error, "ASR实例不可用")
+                        outcome = "asr_unavailable"
+                        idle(self._show_error, "ASR实例不可用")
                         return
 
                     # 转录
@@ -1916,23 +3840,183 @@ class VoCoTypeEngine(IBus.Engine):
 
                     if result.get("success"):
                         text = result.get("text", "").strip()
+                        correction_result = self._correction_manager.apply(text)
+                        if correction_result.changed:
+                            text = correction_result.text
+                            logger.info(
+                                "已应用个人纠错表: replacements=%d",
+                                correction_result.replacement_count,
+                            )
+                        command_result = self._voice_command_processor.process(
+                            text,
+                            mode=mode_name,
+                        )
+                        if command_result.changed:
+                            text = command_result.text
+                            logger.info(
+                                "已应用确定性语音格式命令: mode=%s count=%d",
+                                mode_name,
+                                command_result.command_count,
+                            )
                         if text:
                             final_text = text
                             slm_ms = 0.0
                             slm_reason = "not_used"
                             slm_used = False
 
+                            if assistant_mode:
+                                # A newer recording supersedes this worker.  Do
+                                # not spend another remote request on a result
+                                # that the main loop will discard anyway.
+                                if not self._is_voice_session_current(
+                                    recording_session_id
+                                ):
+                                    outcome = "stale_session"
+                                    return
+                                if assistant_mode == "ask":
+                                    (
+                                        source_text,
+                                        instruction,
+                                        replace_selection,
+                                    ) = self._prepare_ask_request(
+                                        text,
+                                        assistant_snapshot,
+                                    )
+                                    if replace_selection:
+                                        progress_summary = "✨ Ask AI 正在处理选中文字"
+                                        progress_body = "完成前请不要切换输入框或修改原文"
+                                    else:
+                                        progress_summary = "✨ Ask AI 正在回答"
+                                        progress_body = "答案将直接输入到当前光标位置"
+                                else:
+                                    replace_selection = False
+                                    selected_translation = bool(
+                                        assistant_snapshot is not None
+                                        and assistant_snapshot.selected_text
+                                    )
+                                    if selected_translation:
+                                        source_text = assistant_snapshot.selected_text
+                                        instruction = ""
+                                        target_language = (
+                                            self._parse_translation_target(text)
+                                            or self._assistant_translation_target
+                                        )
+                                        progress_summary = "🌐 正在翻译选中文字"
+                                        progress_body = f"目标语言：{target_language}"
+                                    else:
+                                        source_text = text
+                                        instruction = ""
+                                        target_language = self._assistant_translation_target
+                                        progress_summary = "🌐 正在翻译语音"
+                                        progress_body = (
+                                            f"目标语言：{target_language}"
+                                        )
+
+                                if len(source_text) > self._assistant_max_source_chars:
+                                    outcome = "input_too_long"
+                                    idle(
+                                        self._show_nonintrusive_error,
+                                        f"待处理文字过长，请控制在 {self._assistant_max_source_chars} 字以内",
+                                        3000,
+                                    )
+                                    return
+
+                                idle(
+                                    self._show_voice_status,
+                                    progress_summary,
+                                    progress_body,
+                                    "✨ AI 处理中",
+                                )
+                                transformed_text, metrics = (
+                                    self._slm_polisher.transform_with_instruction(
+                                        source_text=source_text,
+                                        instruction=instruction,
+                                        task=assistant_mode,
+                                        target_language=(
+                                            target_language
+                                            if assistant_mode == "translate"
+                                            else self._assistant_translation_target
+                                        ),
+                                        max_output_chars=self._assistant_max_output_chars,
+                                    )
+                                )
+                                if not self._is_voice_session_current(
+                                    recording_session_id
+                                ):
+                                    outcome = "stale_session"
+                                    return
+                                slm_ms = metrics.latency_ms
+                                slm_reason = metrics.reason
+                                slm_used = metrics.used
+                                logger.info(
+                                    "转录流水线 mode=%s asr_ms=%.2f slm_used=%s slm_ms=%.2f fallback_reason=%s",
+                                    assistant_mode,
+                                    asr_ms,
+                                    slm_used,
+                                    slm_ms,
+                                    slm_reason,
+                                )
+                                if self._slm_polisher.is_failure_reason(metrics.reason):
+                                    outcome = "slm_failed"
+                                    idle(
+                                        self._show_nonintrusive_error,
+                                        self._slm_polisher.format_failure_message(
+                                            metrics.reason
+                                        ),
+                                    )
+                                    return
+                                if metrics.reason == "invalid_output":
+                                    outcome = "slm_invalid_output"
+                                    idle(
+                                        self._show_nonintrusive_error,
+                                        "AI 结果未通过安全校验，未修改原文",
+                                        3000,
+                                    )
+                                    return
+
+                                should_replace_selection = bool(
+                                    assistant_snapshot is not None
+                                    and assistant_snapshot.selected_text
+                                    and (
+                                        assistant_mode == "translate"
+                                        or replace_selection
+                                    )
+                                )
+                                if should_replace_selection:
+                                    idle(
+                                        self._replace_assistant_result,
+                                        transformed_text,
+                                        assistant_snapshot,
+                                        recording_focus_generation,
+                                        "Ask AI 完成"
+                                        if assistant_mode == "ask"
+                                        else "翻译选区完成",
+                                    )
+                                else:
+                                    idle(
+                                        self._commit_assistant_result,
+                                        transformed_text,
+                                        recording_focus_generation,
+                                        "Ask AI 回答完成"
+                                        if assistant_mode == "ask"
+                                        else "翻译完成",
+                                        assistant_mode,
+                                    )
+                                outcome = "submitted"
+                                return
+
                             if edit_mode:
                                 if edit_snapshot is None:
                                     logger.warning("编辑模式缺少上下文快照")
-                                    GLib.idle_add(self._show_nonintrusive_error, "编辑上下文获取失败，请重试")
+                                    idle(self._show_nonintrusive_error, "编辑上下文获取失败，请重试")
                                     return
 
                                 rewritten_instruction = self._rewrite_insert_generation_instruction(text)
                                 direct_result = self._apply_direct_edit_command(edit_snapshot, text)
                                 if direct_result.handled:
+                                    outcome = "submitted"
                                     if direct_result.mode == "key_events":
-                                        GLib.idle_add(
+                                        idle(
                                             self._run_key_events,
                                             direct_result.key_events,
                                             direct_result.hint,
@@ -1945,22 +4029,22 @@ class VoCoTypeEngine(IBus.Engine):
                                                 edit_snapshot,
                                                 direct_result.new_text,
                                             )
-                                            GLib.idle_add(
+                                            idle(
                                                 self._commit_text,
                                                 direct_result.new_text,
                                                 "voice_edit",
                                             )
                                         if direct_result.hint:
-                                            GLib.idle_add(self._show_hint, direct_result.hint, 1200)
+                                            idle(self._show_hint, direct_result.hint, 1200)
                                     elif direct_result.mode == "no_replace":
-                                        GLib.idle_add(self._show_hint, direct_result.hint, 1200)
+                                        idle(self._show_hint, direct_result.hint, 1200)
                                     else:
                                         target_text = (
                                             edit_snapshot.text
                                             if direct_result.new_text is None
                                             else direct_result.new_text
                                         )
-                                        GLib.idle_add(
+                                        idle(
                                             self._replace_surrounding_text,
                                             target_text,
                                             edit_snapshot.text,
@@ -1976,7 +4060,12 @@ class VoCoTypeEngine(IBus.Engine):
                                     )
                                     return
 
-                                GLib.idle_add(self._update_auxiliary_status, "✍️ 正在编辑...")
+                                idle(
+                                    self._show_voice_status,
+                                    "✍️ 正在执行语音编辑",
+                                    "正在根据输入框上下文修改文字",
+                                    "✍️ 正在编辑",
+                                )
                                 slm_instruction = rewritten_instruction or text
                                 if rewritten_instruction:
                                     logger.info(
@@ -2000,7 +4089,8 @@ class VoCoTypeEngine(IBus.Engine):
                                         "编辑模式 SLM 调用失败: reason=%s",
                                         metrics.reason,
                                     )
-                                    GLib.idle_add(
+                                    outcome = "slm_failed"
+                                    idle(
                                         self._show_nonintrusive_error,
                                         self._slm_polisher.format_failure_message(metrics.reason),
                                     )
@@ -2014,7 +4104,7 @@ class VoCoTypeEngine(IBus.Engine):
                                     slm_ms,
                                     slm_reason,
                                 )
-                                GLib.idle_add(
+                                idle(
                                     self._replace_surrounding_text,
                                     edited_text,
                                     edit_snapshot.text,
@@ -2022,6 +4112,7 @@ class VoCoTypeEngine(IBus.Engine):
                                     True,
                                     "",
                                 )
+                                outcome = "submitted"
                                 return
 
                             if long_mode:
@@ -2030,10 +4121,17 @@ class VoCoTypeEngine(IBus.Engine):
                                     long_mode=True,
                                 )
                                 if should_polish:
-                                    GLib.idle_add(self._update_preedit, "✨ 润色中...")
+                                    idle(
+                                        self._show_voice_status,
+                                        "✨ 正在润色长句",
+                                        "保持原意并整理口语与标点",
+                                        "✨ 润色中",
+                                    )
                                     polished_text, metrics = self._slm_polisher.polish(
                                         text,
                                         long_mode=True,
+                                        prompt_profile=recording_workflow.prompt_profile,
+                                        glossary=recording_workflow.glossary or None,
                                     )
                                     slm_ms = metrics.latency_ms
                                     slm_reason = metrics.reason
@@ -2043,6 +4141,7 @@ class VoCoTypeEngine(IBus.Engine):
                                             "长句 SLM 调用失败: reason=%s",
                                             metrics.reason,
                                         )
+                                        outcome = "slm_failed"
                                         logger.info(
                                             "转录流水线 mode=%s asr_ms=%.2f slm_used=%s slm_ms=%.2f fallback_reason=%s",
                                             "long",
@@ -2051,13 +4150,23 @@ class VoCoTypeEngine(IBus.Engine):
                                             slm_ms,
                                             slm_reason,
                                         )
-                                        GLib.idle_add(
-                                            self._show_error,
-                                            self._slm_polisher.format_failure_message(
-                                                metrics.reason
-                                            ),
-                                        )
-                                        return
+                                        if self._slm_fallback_to_original:
+                                            final_text = polished_text
+                                            idle(
+                                                self._show_nonintrusive_error,
+                                                self._slm_polisher.format_failure_message(
+                                                    metrics.reason
+                                                ) + "，已使用原始识别文本",
+                                                3000,
+                                            )
+                                        else:
+                                            idle(
+                                                self._show_error,
+                                                self._slm_polisher.format_failure_message(
+                                                    metrics.reason
+                                                ),
+                                            )
+                                            return
                                     final_text = polished_text
                                 else:
                                     slm_reason = (
@@ -2067,36 +4176,88 @@ class VoCoTypeEngine(IBus.Engine):
                                     )
 
                             logger.info(
-                                "转录流水线 mode=%s asr_ms=%.2f slm_used=%s slm_ms=%.2f fallback_reason=%s",
-                                "long" if long_mode else "normal",
+                                "转录流水线 mode=%s workflow=%s asr_ms=%.2f slm_used=%s slm_ms=%.2f fallback_reason=%s",
+                                mode_name,
+                                recording_workflow.name,
                                 asr_ms,
                                 slm_used,
                                 slm_ms,
                                 slm_reason,
                             )
-                            GLib.idle_add(self._commit_text, final_text)
+                            delivery_ready_at = time.perf_counter()
+                            delivery_complete = threading.Event()
+
+                            def deliver_dictation() -> bool:
+                                nonlocal delivery_ms
+                                delivery_ms = (
+                                    time.perf_counter() - delivery_ready_at
+                                ) * 1000.0
+                                try:
+                                    if auto_submit:
+                                        return self._commit_text_and_submit(
+                                            final_text,
+                                            recording_focus_generation,
+                                        )
+                                    return self._commit_text(
+                                        final_text,
+                                        history_mode=mode_name,
+                                    )
+                                finally:
+                                    delivery_complete.set()
+
+                            idle(deliver_dictation)
+                            # The input itself is still delivered asynchronously
+                            # on the IBus main loop.  Waiting only in this worker
+                            # lets metrics include real queue-to-commit delay
+                            # without blocking a key event or the application.
+                            outcome = (
+                                "submitted"
+                                if delivery_complete.wait(timeout=1.0)
+                                else "delivery_timeout"
+                            )
                         else:
+                            outcome = "empty_asr"
                             logger.info(
                                 "转录流水线 mode=%s asr_ms=%.2f slm_used=false slm_ms=0.00 fallback_reason=empty_asr_text",
-                                "edit" if edit_mode else ("long" if long_mode else "normal"),
+                                mode_name,
                                 asr_ms,
                             )
-                            GLib.idle_add(self._clear_preedit)
+                            idle(
+                                self._show_nonintrusive_error,
+                                "没有识别到文字，请再说一次",
+                                2400,
+                            )
                     else:
+                        outcome = "asr_failed"
                         error = result.get("error", "未知错误")
-                        GLib.idle_add(self._show_error, error)
+                        idle(self._show_error, error)
                 finally:
                     # 删除临时文件
                     try:
                         os.unlink(temp_path)
-                    except:
+                    except OSError:
                         pass
-                    if long_mode or edit_mode:
-                        self._slm_polisher.release()
+                    if long_mode or edit_mode or assistant_mode:
+                        self._release_slm_for_session(recording_session_id)
+                    if not auto_submit and not edit_mode and not assistant_mode:
+                        idle(self._close_voice_status)
 
             except Exception as e:
+                outcome = "exception"
                 logger.error(f"转录失败: {e}")
-                GLib.idle_add(self._show_error, str(e))
+                idle(self._show_error, str(e))
+            finally:
+                self._record_latency_sample(
+                    mode_name,
+                    capture_ms=capture_ms,
+                    prepare_ms=prepare_ms,
+                    asr_wait_ms=asr_wait_ms,
+                    asr_ms=asr_ms,
+                    slm_ms=slm_ms,
+                    delivery_ms=delivery_ms,
+                    total_ms=(time.perf_counter() - capture_stop_started) * 1000.0,
+                    outcome=outcome,
+                )
 
         threading.Thread(target=do_transcribe, daemon=True).start()
 
@@ -2179,11 +4340,23 @@ class VoCoTypeEngine(IBus.Engine):
                 f"sel='{self._clip_probe_text(selected)}' "
                 f"all='{self._clip_probe_text(surrounding, 72)}']"
             )
-            logger.info("SURROUNDING_PROBE %s", probe_text)
-            self._commit_text(probe_text)
+            logger.info(
+                "SURROUNDING_PROBE cap=%d len=%d cursor=%d anchor=%d prev_len=%d cur_len=%d sel_len=%d",
+                int(has_surrounding_cap),
+                text_len,
+                cursor,
+                anchor,
+                len(previous_sentence),
+                len(current_sentence),
+                len(selected),
+            )
+            self._commit_text(probe_text, mutation_source="diagnostic")
         except Exception as exc:
             logger.warning("SURROUNDING_PROBE failed: %s", exc)
-            self._commit_text(f"[VT-SURR error='{self._clip_probe_text(str(exc), 64)}']")
+            self._commit_text(
+                f"[VT-SURR error='{self._clip_probe_text(str(exc), 64)}']",
+                mutation_source="diagnostic",
+            )
 
     def _clear_preedit(self):
         """清除预编辑文本"""
@@ -2191,20 +4364,202 @@ class VoCoTypeEngine(IBus.Engine):
         self._clear_auxiliary_text()
         return False  # 用于GLib.timeout_add
 
-    def _commit_text(self, text: str, mutation_source: str = "app_commit"):
-        """提交文本到应用"""
+    def _copy_to_clipboard(self, text: str):
+        """将文本写入系统剪贴板（Wayland wl-copy 或 xclip）"""
+        try:
+            if shutil.which("wl-copy"):
+                p = subprocess.Popen(["wl-copy"], stdin=subprocess.PIPE)
+                p.communicate(input=text.encode("utf-8"))
+                return True
+            if shutil.which("xclip"):
+                p = subprocess.Popen(["xclip", "-selection", "clipboard"], stdin=subprocess.PIPE)
+                p.communicate(input=text.encode("utf-8"))
+                return True
+        except Exception as exc:
+            logger.warning("写入剪贴板失败: %s", exc)
+        return False
+
+    def _assistant_focus_matches(self, expected_focus_generation: int) -> bool:
+        return bool(
+            self._is_engine_active()
+            and self._focus_generation == int(expected_focus_generation)
+        )
+
+    def _preserve_assistant_result_after_focus_change(self, text: str) -> bool:
+        self._status_indicator.close()
+        if self._copy_to_clipboard(text):
+            self._show_nonintrusive_error(
+                "焦点已变化，AI 结果未上屏，已复制到剪贴板",
+                3500,
+            )
+        else:
+            self._show_nonintrusive_error(
+                "焦点已变化，AI 结果未上屏",
+                3500,
+            )
+        return False
+
+    def _replace_assistant_result(
+        self,
+        replacement: str,
+        snapshot: SurroundingSnapshot,
+        expected_focus_generation: int,
+        hint: str = "Ask AI 完成",
+    ) -> bool:
+        """Replace exactly the selection captured when Ask AI started."""
+
+        if not self._assistant_focus_matches(expected_focus_generation):
+            return self._preserve_assistant_result_after_focus_change(replacement)
+
+        text = snapshot.text or ""
+        cursor = max(0, min(int(snapshot.cursor_pos), len(text)))
+        anchor = max(0, min(int(snapshot.anchor_pos), len(text)))
+        start, end = sorted((cursor, anchor))
+        if end > start:
+            new_text = text[:start] + replacement + text[end:]
+        else:
+            # This path is only reachable when ask_requires_selection=false.
+            new_text = replacement
+
+        return self._replace_surrounding_text(
+            new_text,
+            text,
+            cursor,
+            True,
+            hint,
+        )
+
+    def _commit_assistant_result(
+        self,
+        text: str,
+        expected_focus_generation: int,
+        hint: str,
+        history_mode: str = "unknown",
+    ) -> bool:
+        """Commit an assistant result only to the original active input field."""
+
+        if not self._assistant_focus_matches(expected_focus_generation):
+            return self._preserve_assistant_result_after_focus_change(text)
+        # The assistant-specific completion status below replaces the
+        # recognition status; avoid one redundant notification round trip.
+        self._commit_text(
+            text,
+            show_completion=False,
+            history_mode=history_mode,
+        )
+        if hint:
+            GLib.timeout_add(30, self._show_hint, hint, 1200)
+        return False
+
+    def _commit_text(
+        self,
+        text: str,
+        mutation_source: str = "app_commit",
+        show_completion: bool = True,
+        history_mode: str = "unknown",
+    ):
+        """提交文本到应用；若无焦点则备选复制到剪贴板"""
+        # Voice/assistant commits are not backed by a Rime raw-code prefix, so
+        # they must terminate keyboard-context ranking across the boundary.
+        reset_rime_context = getattr(self, "_reset_rime_context", None)
+        if callable(reset_rime_context):
+            reset_rime_context()
+        # Commit before touching external status UI.  A slow notification
+        # service must never sit in front of the user's recognized text.
         self._clear_preedit()
-        self.commit_text(IBus.Text.new_from_string(text))
+
+        # 即使失去焦点也尝试 commit
+        try:
+            self.commit_text(IBus.Text.new_from_string(text))
+        except Exception as exc:
+            logger.warning("Direct commit_text 失败: %s", exc)
+
+        # 保底逻辑：如果当前应用无焦点，同时复制一份到系统剪贴板，确保万无一失！
+        if not self._has_focus:
+            if self._copy_to_clipboard(text):
+                logger.info(
+                    "无窗口焦点，已将语音识别文本复制到剪贴板: len=%d text=<redacted>",
+                    len(text or ""),
+                )
+                self._update_auxiliary_status("📋 文本已复制到剪贴板(Ctrl+V)")
+                GLib.timeout_add(3000, self._clear_auxiliary_text)
+
         if mutation_source == "voice_edit":
             self._last_text_change_source = "voice_edit"
         else:
             self._last_text_change_source = "app_commit"
             self._last_internal_edit_text = None
-        logger.info(f"已提交文本: {text}")
+            if mutation_source == "app_commit":
+                self._dictation_history.remember(text, history_mode)
+        logger.info("已提交文本: len=%d text=<redacted>", len(text or ""))
+        if (
+            show_completion
+            and self._has_focus
+            and mutation_source != "voice_edit"
+        ):
+            self._show_hint("文字已输入", 700)
+        return False
+
+    def _commit_text_and_submit(self, text: str, expected_focus_generation: int) -> bool:
+        """Commit recognized text and press Enter for Alt+3 mode."""
+        target_is_active = (
+            self._is_engine_active()
+            and self._focus_generation == expected_focus_generation
+        )
+        # Alt+3 immediately replaces the recognition status with the sending
+        # status, so skip the intermediate generic "文字已输入" notification.
+        self._commit_text(
+            text,
+            show_completion=False,
+            history_mode="submit",
+        )
+
+        if (
+            not target_is_active
+            or not self._is_engine_active()
+            or self._focus_generation != expected_focus_generation
+        ):
+            logger.warning("Alt+3 自动发送已取消：输入焦点发生变化")
+            self._show_nonintrusive_error("焦点已变化，已保留文字但未自动回车", 3000)
+            return False
+
+        self._show_voice_status(
+            "↵ 正在自动发送",
+            "VoCoType 将为你按下 Enter",
+            "↵ 正在自动回车",
+        )
+        GLib.timeout_add(
+            self._auto_submit_delay_ms,
+            self._send_auto_submit_enter,
+            expected_focus_generation,
+        )
+        return False
+
+    def _send_auto_submit_enter(self, expected_focus_generation: Optional[int] = None) -> bool:
+        """Send a safe press/release pair to the still-active input client."""
+        focus_matches = (
+            expected_focus_generation is None
+            or self._focus_generation == expected_focus_generation
+        )
+        if not self._is_engine_active() or not focus_matches:
+            logger.warning("Alt+3 自动回车前焦点发生变化，已取消")
+            self._show_nonintrusive_error("焦点已变化，已取消自动回车", 3000)
+            return False
+
+        try:
+            keyval = int(IBus.KEY_Return)
+            keycode = self._keycode_for_keyval(keyval)
+            release_mask = int(IBus.ModifierType.RELEASE_MASK)
+            self.forward_key_event(keyval, keycode, 0)
+            self.forward_key_event(keyval, keycode, release_mask)
+            logger.info("Alt+3 自动回车已发送")
+            self._show_hint("文字已输入并发送", 900)
+        except Exception as exc:
+            logger.warning("Alt+3 自动回车发送失败: %s", exc)
+            self._show_nonintrusive_error("自动回车发送失败，请手动按 Enter", 3000)
+            return False
         return False
 
     def _show_error(self, error: str):
         """显示错误信息"""
-        self._update_preedit(f"❌ {error}")
-        GLib.timeout_add(2000, self._clear_preedit)
-        return False
+        return self._show_nonintrusive_error(error, 2600)

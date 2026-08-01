@@ -7,6 +7,33 @@ from datetime import datetime
 from logging.handlers import RotatingFileHandler, TimedRotatingFileHandler
 
 
+def _chmod_owner_only(path: str) -> None:
+    """Best-effort owner-only permissions for logs that may contain metadata."""
+
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+class OwnerOnlyRotatingFileHandler(RotatingFileHandler):
+    """Rotating handler whose active file is always mode 0600."""
+
+    def _open(self):
+        stream = super()._open()
+        _chmod_owner_only(self.baseFilename)
+        return stream
+
+
+class OwnerOnlyTimedRotatingFileHandler(TimedRotatingFileHandler):
+    """Timed rotating handler whose active file is always mode 0600."""
+
+    def _open(self):
+        stream = super()._open()
+        _chmod_owner_only(self.baseFilename)
+        return stream
+
+
 def setup_logging(
     level: str = "INFO",
     log_dir: str = None,
@@ -33,9 +60,13 @@ def setup_logging(
     """
     root_logger = logging.getLogger()
     
-    # 避免重复配置：清空已有handlers
-    if root_logger.handlers:
-        root_logger.handlers.clear()
+    # 避免重复配置，同时关闭旧文件描述符，防止设置/测试重复初始化时泄露句柄。
+    for handler in list(root_logger.handlers):
+        root_logger.removeHandler(handler)
+        try:
+            handler.close()
+        except Exception:
+            pass
     
     root_logger.setLevel(getattr(logging, level.upper(), logging.INFO))
     
@@ -57,7 +88,7 @@ def setup_logging(
             log_parent = os.path.dirname(expanded_log_file) or "."
             os.makedirs(log_parent, exist_ok=True)
 
-            file_handler = RotatingFileHandler(
+            file_handler = OwnerOnlyRotatingFileHandler(
                 expanded_log_file,
                 maxBytes=max_bytes,
                 backupCount=backup_count,
@@ -89,7 +120,7 @@ def setup_logging(
             # when='midnight': 每天午夜轮转
             # interval=1: 每1天
             # backupCount=3: 保留3个备份文件
-            file_handler = TimedRotatingFileHandler(
+            file_handler = OwnerOnlyTimedRotatingFileHandler(
                 log_file,
                 when='midnight',
                 interval=1,

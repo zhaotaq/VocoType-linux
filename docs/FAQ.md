@@ -1,807 +1,299 @@
-# VoCoType 常见问题与故障排除
+# VoCoType 常见问题与安全排查
 
-本文档总结了VoCoType使用过程中的常见问题及解决方案。
+本文档适用于 VoCoType Linux IBus 版。排查默认只读；任何安装、升级、重启或模型下载都必须由用户明确执行。
 
-## 目录
+## 先记住这些安全边界
 
-- [安装问题](#安装问题)
-- [Rime拼音输入问题](#rime拼音输入问题)
-- [音频和识别问题](#音频和识别问题)
-- [如何查看日志](#如何查看日志)
+- 不要为了修复 IBus 去安装、启动或切换 Fcitx5。
+- 不要手工覆盖 `/usr/share/ibus/component/vocotype.xml`；使用安装器或事务升级器。
+- 不要整目录删除 ModelScope/Hugging Face 缓存。缓存问题应先用诊断确认具体缺失文件。
+- 不要在正在输入时重启 IBus。需要重启时，先保存当前内容，再从“VoCoType 设置与诊断”中确认执行。
+- 设置窗口显示“未保存”时，关闭或重新加载会先询问；如果配置被其他程序改过，VoCoType 会取消本次保存并要求重新加载，不会静默覆盖。
+- 设置窗口显示“已保存，待应用”时，文件已经安全写入，但当前输入法进程尚未加载；明确点击“立即应用”后，只有新 IBus 进程成功连接才会变成“已保存并生效”。超时显示“应用未确认”不等于设置丢失，可直接进入诊断页检查。
+- “预览变更”和导入预览会用分组列表显示原值、新值与需要处理的错误；密钥、token 和密码值不会出现在预览中。
+- 日志和诊断默认隐去语音文字与凭据；分享日志前仍应检查是否包含个人路径或应用信息。
 
----
+## 最快的排查入口
 
-## 安装问题
+首选打开应用菜单中的“VoCoType 设置与诊断”。“开始使用”页会分别显示：
 
-### Python版本必须是3.11-3.12
-### Python版本必须是3.11-3.12
+- 配置是否有效
+- 麦克风是否存在
+- 当前 IBus 输入源
+- 安装文件是否完整
+- 当前运行版本与已安装版本
+- 配置是否等待重启生效
+- 启用 AI 时凭据是否可用
 
-**重要**：VoCoType要求Python版本必须是3.11或3.12，**不支持Python 3.13及以上版本以及3.10及以下版本**。
+命令行只读检查：
 
-**为什么有这个限制**：
-VoCoType依赖的onnxruntime库目前只支持Python 3.11-3.12，不支持3.13+。  
-python 3.10版本的pyrime包版本太低了，没法成功调用librime，所以可用的最低版本是3.11
-
-**常见错误**：
-```
-ERROR: Could not find a version that satisfies the requirement onnxruntime
-ERROR: No matching distribution found for onnxruntime
-```
-
-**检查当前Python版本**：
 ```bash
-python --version
-# 或
-python3 --version
+vocotype-diagnostics status
+vocotype-diagnostics doctor
+vocotype-diagnostics verify-install
+~/.local/libexec/vocotype-settings --readiness
 ```
 
-**解决方案**：
+`status`、`doctor` 和 `verify-install` 不重启、不切换、不修改配置。
 
-**方法1：使用uv自动管理（推荐）**
+设置程序“诊断”页会把这些内部结果整理成健康卡片、影响说明和建议下一步，不需要阅读 JSON。普通“刷新诊断”只查询麦克风设备信息，不会打开录音流；只有明确点击“测试麦克风信号”才会短暂采样。页面不显示 API Key、语音全文、文本哈希、模型缓存路径或完整进程命令。
+
+完整安装还会检查应用菜单入口、专用 SVG 图标和 AppStream 元数据是否互相引用同一个应用 ID。升级后旧入口会被保留为隐藏兼容项，不应出现两个 VoCoType 图标；若图标仍显示为通用麦克风，请先运行“验证安装完整性”，不要手工复制单个图标文件。
+
+## 无法输入中文或快捷键没反应
+
+### 1. 确认桌面正在使用 IBus VoCoType
+
 ```bash
-# 安装uv
-pip install uv
-
-# uv会自动下载并使用正确的Python版本
-# 运行安装脚本时会自动处理
-./scripts/install-ibus.sh
+ibus engine
+vocotype-diagnostics status
 ```
 
-**方法2：手动安装正确的Python版本**
+`ibus engine` 应输出 `vocotype`。如果显示其他引擎，从系统输入源菜单切换到 VoCoType，不需要重装。
 
-**Debian/Ubuntu**：
+### 2. 确认安装副本完整
+
 ```bash
-# 安装Python 3.12
-sudo apt install python3.12 python3.12-venv python3.12-dev
-
-# 使用Python 3.12创建虚拟环境
-python3.12 -m venv .venv
-source .venv/bin/activate
+vocotype-diagnostics verify-install
 ```
 
-**Fedora**：
-```bash
-# 安装Python 3.12
-sudo dnf install python3.12 python3.12-devel
+如果报告安装不完整，先保存报告。不要手工复制单个 Python 文件或 IBus XML；使用原安装器进行完整验收，或使用候选升级器先只读预览：
 
-# 使用Python 3.12创建虚拟环境
-python3.12 -m venv .venv
-source .venv/bin/activate
+```bash
+scripts/upgrade-ibus.sh
 ```
 
-**验证**：
+不带 `--yes` 时不会写入。
+
+### 3. 确认快捷键配置
+
+IBus 默认快捷键：
+
+| 快捷键 | 功能 | 额外条件 |
+|---|---|---|
+| `Alt+1` | 普通语音输入 | 无 |
+| `Alt+2` | 长句输入/润色 | 启用 SLM 后才会调用润色 |
+| `Alt+3` | 识别后自动回车 | 焦点改变时会取消自动回车 |
+| `Alt+4` | Ask AI | 需启用 SLM 与助手 |
+| `Alt+5` | 语音/选区翻译 | 需启用 SLM 与助手 |
+
+在设置程序“常规”页查看当前快捷键。修改后会显示“需要重启 IBus”，不会自动中断当前输入。
+
+## 提示“没有检测到麦克风”
+
+### 只读查看设备
+
 ```bash
-# 激活虚拟环境后检查版本
-python --version
-# 应该显示 Python 3.11.x 或 3.12.x
-# 应该显示 Python 3.11.x 或 3.12.x
+vocotype-diagnostics doctor
 ```
 
----
+### 显式测试真实信号
 
-### 缺少系统依赖
-
-**错误**：编译失败，缺少系统库
-
-**解决方案**：
-
-**Debian/Ubuntu**：
 ```bash
-sudo apt install build-essential pkg-config libcairo2-dev \
-  libgirepository1.0-dev libportaudio2
+vocotype-diagnostics microphone --duration-ms 800
 ```
 
-**Fedora/RHEL**：
+`microphone` 会在用户显式执行后打开当前麦克风约 0.8 秒，只返回帧数、RMS、峰值和溢出计数，不保存音频。
+
+常见结果：
+
+- `no_frames`：设备可打开，但未返回音频帧；检查系统麦克风权限。
+- `silence` / `low_signal`：可能选到了蓝牙空通道、显示器监听源或错误设备。
+- `ok`：输入帧与电平正常。
+- `clipping`：输入增益过高，可能降低识别率。
+
+在设置程序“常规”页选择明确的麦克风。保存后先完成当前输入，再确认重启 IBus 使其生效。
+
+## 有声音，但识别文字完全错误
+
+1. 先运行真实信号测试，排除选错设备、静音或削波。
+2. 只读查看当前 ASR 能力：
+
+   ```bash
+   vocotype-diagnostics asr
+   ```
+
+3. 如果有一段已知原文的本地音频，可显式运行：
+
+   ```bash
+   vocotype-diagnostics asr-benchmark \
+     --audio /path/to/sample.wav \
+     --include-cached \
+     --reference "你说过的原文"
+   ```
+
+基准只使用本机已缓存模型，不会下载、不会切换生产模型，默认不输出识别全文。
+
+不要立即添加“个人纠错”规则来遮掩整句失真。纠错表只适合已经多次确认的稳定错词。
+
+## 模型缓存或加载失败
+
+先查看能力与日志：
+
 ```bash
-sudo dnf install gcc-c++ pkgconfig cairo-devel \
-  gobject-introspection-devel portaudio
-```
-
----
-
-### Rime开发库缺失（完整版）
-
-**错误**：pyrime安装失败
-
-**解决方案**：
-
-**Fedora/RHEL**：
-```bash
-sudo dnf install librime-devel ibus-rime
-```
-
-**Debian/Ubuntu**：
-```bash
-sudo apt install librime-dev ibus-rime
-```
-Ubuntu 22.04 官方源的 librime-dev/ibus-rime 版本偏旧，必要时请卸载后手动编译安装。
-
-然后重新安装：
-```bash
-pip install --force-reinstall pyrime
-```
-
----
-
-### IBus组件未识别（GNOME）
-
-**症状**：安装后在输入法列表中找不到VoCoType
-
-**原因**：GNOME要求组件安装在系统目录
-
-**解决方案**：
-```bash
-sudo cp ~/.local/share/ibus/component/vocotype.xml \
-  /usr/share/ibus/component/
-ibus restart
-```
-
----
-
-## Rime拼音输入问题
-
-### 输入后直接出字母，无法使用拼音
-
-**症状**：
-- 按键后直接输出字母，没有候选词
-- 无法使用拼音输入中文
-
-**可能原因**：
-1. Rime配置未正确加载
-2. Rime服务未正常启动
-3. 输入方案未正确选择
-
-**排查步骤**：
-
-#### 1. 查看日志
-```bash
-# 使用日志分析工具
-./cc-gen-script/analyze-rime-logs.sh
-
-# 或直接查看日志
+vocotype-diagnostics asr
 tail -100 ~/.local/share/vocotype/ibus.log
 ```
 
-#### 2. 检查关键日志信息
-
-查看是否有以下错误：
-```bash
-# 查看Rime初始化日志
-grep -i "rime" ~/.local/share/vocotype/ibus.log | tail -20
-
-# 查看错误信息
-grep -i "error\|failed" ~/.local/share/vocotype/ibus.log | tail -20
-```
-
-**正常情况应该看到**：
-```
-Rime API 创建 (addr=...), 初始化中...
-Session ID: XXX
-尝试使用用户配置的方案: double_pinyin_flypy
-```
-
-**如果看到错误**：
-- `找不到可用的 Rime 配置目录` → 安装ibus-rime
-- `pyrime 未安装` → 安装librime-devel和pyrime
-- `初始化失败` → 检查Rime配置文件
-
-#### 3. 验证Rime配置
+如果明确需要下载默认模型，使用专用入口：
 
 ```bash
-# 检查Rime配置目录
-ls ~/.config/ibus/rime/
-
-# 应该看到这些文件
-# - default.yaml
-# - build/ 目录
+vocotype-download-models
 ```
 
-如果配置缺失，重新部署Rime：
-```bash
-ibus-daemon -drx
-```
+该命令会联网并写入模型缓存，只在用户明确需要时执行。如果诊断显示缓存不完整，应先保留报告，再精确处理对应模型；不要整目录删除其他应用共享的缓存。
 
----
+## `Alt+2` 润色失败或 `Alt+4/5` 无反应
 
-## 音频和识别问题
+- `Alt+2` 在 SLM 关闭时仍会完成本地 ASR，但不调用润色。
+- `Alt+4/5` 只在 `slm.enabled` 与 `assistant.enabled` 同时开启时由 VoCoType 处理。
+- 远程 SLM 需要可用 endpoint、model 和凭据；凭据应存放在环境变量或权限 `0600` 的 `secrets.json`。
+- 长句润色失败时默认保留并提交原始 ASR 文字，不应丢失整次输入。
 
-### 麦克风无法使用
+在“AI 与提示词”页保存前点击“校验”。就绪页只显示凭据来源和是否可用，不显示密钥。
 
-**错误**：无法创建音频输入流
+## `Alt+3` 没有自动回车
 
-**解决方案**：
+VoCoType 只在下列条件都成立时发送 Enter：
 
-1. 安装PortAudio：
-   ```bash
-   # Debian/Ubuntu
-   sudo apt install libportaudio2
+- 本次识别成功并已将文字交付给应用
+- 录音开始时的输入框仍然保持激活
+- 焦点代次没有改变
 
-   # Fedora
-   sudo dnf install portaudio
-   ```
+录音期间切换窗口或输入框时，文字可以保留，但会故意取消自动回车，避免误提交到其他窗口。
 
-2. 重新配置音频设备：
-   ```bash
-   python scripts/setup-audio.py
-   ```
+## 如何不离开设置窗口试用 `Alt+1～Alt+5`
 
-3. 检查可用设备：
-   ```bash
-   python -c "import sounddevice; print(sounddevice.query_devices())"
-   ```
+打开设置中心的“语音试用”页，确认顶部显示 VoCoType 已激活，再点击临时文本框。五张卡片显示已保存的真实快捷键和模式是否可用；“载入选区示例”可以直接验证 Ask AI 和翻译，`Alt+3` 的 Enter 会在试用区中表现为换行。
 
----
+试用页不会自动开麦，其文本不写入设置或自动保存。但它使用的仍是真正输入法：如果已启用持久语音历史，识别结果仍会按该开关记录；如果已启用远程 AI，`Alt+2/4/5` 可能将识别或选中文字发送到已配置的接口。页面会显示这些提醒。
 
-### 模型加载失败
+## 如何把试用中的识别错词变成个人纠错
 
-**错误**：ASR模型加载失败
+先在“语音试用”的临时文本框中只选中识别错词或短语，再点击“从选区创建纠错”。VoCoType 会跳转到“工作流与纠错”并只填入“识别错词”；正确词必须由你填写。之后仍需依次点击“添加纠错”和窗口顶部“保存”，并在需要时显式打开“个人纠错”开关。它不会根据选区自动学习或自动启用规则。
 
-**原因**：
-- 首次下载模型需要时间（~500MB）
-- 网络连接问题
-- 磁盘空间不足
+如果错词已存在，按钮会变为“打开已有纠错”，避免重复规则。如果纠错表单还有未提交草稿，跨页操作会先询问是否放弃；取消时保留原草稿。选区上限为 2000 字符，个人纠错最多 100 条；这些限制会在改写表单前检查。
 
-**解决方案**：
+## 如何在保存前确认纠错规则不会改坏文字
 
-1. 检查磁盘空间：
-   ```bash
-   df -h ~/.cache/
-   ```
+打开“工作流与纠错”，在个人纠错表单下方的“保存前纠错试验台”输入一条包含错词的测试句。试验台会把当前表单当作尚未保存的候选规则，与列表中的规则一起按从上到下的真实运行顺序计算；模拟输出、命中的规则和替换次数会立即显示。区分大小写和“只替换完整词”使用的也是输入法运行时同一套匹配函数。
 
-2. 清除缓存重试：
-   ```bash
-   rm -rf ~/.cache/modelscope/
-   ```
+“重复规则”表示两条规则覆盖同一输入；“前序规则可能遮蔽后序规则”表示前面的替换会先改掉后面规则要寻找的源词；“前序输出会继续触发后序规则”表示一次替换会继续级联；“长短源词存在包含关系”表示上下移动规则可能改变结果。这些提示不会擅自删除或重排规则，最终仍由用户确认。
 
-3. 查看下载进度：
-   ```bash
-   tail -f ~/.local/share/vocotype/ibus.log
-   ```
+测试句只保留在当前设置窗口内存中，不写配置、语音历史或日志，不访问网络，也不计入“未保存修改”。试验台即使在个人纠错关闭时也可以模拟启用后的效果，但不会替你打开开关。测试句超过 8000 字符，或预计输出超过 20000 字符时会安全停止；目标为空的损坏规则则由编辑器和运行时共同拒绝。
 
----
+## 如何安全地提供故障信息
 
-## 如何查看日志
+在设置中心的“诊断与恢复”页点击“复制安全支持摘要”。它会在后台执行只读检查，不打开麦克风，然后把版本、桌面/会话类别、VoCoType 是否激活、配置错误数、待应用状态、麦克风通道/采样率和安装检查复制到剪贴板。
 
-### 日志位置
+摘要不包含语音文字、历史正文、提示词、热词、API Key、麦克风名称、完整路径、进程命令、日志、远程接口或模型名。在发送前仍可先粘贴到本地文本编辑器再检查一次。
 
-**IBus版本**：
-```bash
-~/.local/share/vocotype/ibus.log
-```
+## 如何确认自己正在运行哪个版本
 
-**Fcitx 5版本**：
-```bash
-~/.local/share/vocotype-fcitx5/logs/
-```
+在设置中心右上角菜单选择“关于 VoCoType”。对话框会分开显示设置程序版本、当前设置程序代码、已安装版本和可选候选源码，而不是只显示一个可能误导的版本号。“设置程序代码与安装版不一致”通常表示正在从候选源码打开设置，或安装后旧设置进程还在运行；它不会被误报为输入法引擎已升级。IBus 配置是否已生效仍以窗口顶部的“待应用/已确认”状态为准。
 
-### 使用日志分析工具
+打开“关于”只读取本地版本文件，不联网。“项目主页（外部）”和“报告问题（外部）”仅在你点击后才交给系统默认浏览器；可先用“复制版本信息”获取不含本地路径的文本。
 
-VoCoType提供了交互式日志分析工具：
+## 如何使用或彻底清理语音历史
 
-```bash
-./cc-gen-script/analyze-rime-logs.sh
-```
+持久历史默认关闭；这时只在输入法进程内存中保留少量记录，用于“重复上一条语音”，关闭进程后消失。需要历史中心时，在设置程序“语音历史”页开启、保存并重启 IBus。
 
-**功能菜单**：
-1. 查看session生命周期
-2. 查看错误日志
-3. 查看按键处理日志
-4. 查看编码问题
-5. Session统计
-6. 实时监控
-7. 查看完整日志
+历史中心支持本地搜索、逐条复制、删除、撤销最近一次删除和清空全部。删除标记会阻止运行中的新版引擎把旧内存快照重新写回，不需要为了清空再额外重启。如果关闭持久化后磁盘仍有旧记录，页面会只显示数量而不展示正文，并保留“清空全部”入口。
 
-### 常用日志查看命令
+若页面提示权限过宽，可点击“修复历史权限”；该操作只对当前用户拥有的普通文件执行 `0600` 收紧。符号链接、其他用户所有的文件、损坏或未知格式不会被自动读取、删除或覆盖。不要把完整历史文件附到问题报告中。
 
-**查看最近的错误**：
-```bash
-grep -i "error\|failed" ~/.local/share/vocotype/ibus.log | tail -20
-```
+## 系统通知、Overlay 与输入速度
 
-**查看Rime相关日志**：
-```bash
-grep -i "rime" ~/.local/share/vocotype/ibus.log | tail -30
-```
+当前低延迟推荐值：
 
-**实时监控日志**：
-```bash
-tail -f ~/.local/share/vocotype/ibus.log
-```
-
-**查看按键处理**：
-```bash
-grep "Key event:\|handled=" ~/.local/share/vocotype/ibus.log | tail -20
-```
-
----
-
-## 获取帮助
-
-如果以上方案无法解决问题：
-
-1. **查看完整日志**：
-   ```bash
-   less ~/.local/share/vocotype/ibus.log
-   ```
-
-2. **使用日志分析脚本**：
-   ```bash
-   ./cc-gen-script/analyze-rime-logs.sh
-   ```
-
-3. **提交Issue**：
-   - 包含错误信息
-   - 包含相关日志片段
-   - 说明操作系统和Python版本
-
----
-
-**最后更新**：2026-01-09
-- 每个实例有独立的输入上下文
-- 在 `do_disable()` 时释放session
-
-**验证**：
-```bash
-grep "handled=" ~/.local/share/vocotype/ibus.log | tail -20
-```
-应该看到大部分按键 `handled=True`。
-
----
-
-### 3. Session内存泄漏
-
-**症状**：
-- Session数量不断增加
-- 内存占用持续上升
-- 日志显示：`Engine #7 created`（编号不断增长）
-
-**原因**：IBus不会调用 `do_destroy()`，engine实例被缓存不销毁，导致session累积。
-
-**解决方案**：
-在 `do_disable()` 中释放session（`ibus/engine.py:321-332`）：
-- 当用户切换到其他输入法时释放session
-- 使用 `api.destroy_session(session_id)` 释放资源
-- 从全局跟踪集合中移除session ID
-
-**验证**：
-```bash
-grep "active sessions:" ~/.local/share/vocotype/ibus.log | tail -10
-```
-应该看到session被正确释放，活跃数量保持在较低水平。
-
----
-
-## 安装和依赖问题
-
-### 4. Python 3.13+不兼容
-
-**错误**：安装失败，onnxruntime无法安装
-
-**原因**：onnxruntime官方构建仅支持Python 3.11-3.12
-
-**解决方案**：
-1. 使用Python 3.11或3.12
-2. 安装 `uv` 工具自动管理Python版本：
-   ```bash
-   pip install uv
-   ```
-3. Debian/Ubuntu用户需安装对应版本的venv包：
-   ```bash
-   sudo apt install python3.12-venv
-   ```
-
-**参考**：https://github.com/microsoft/onnxruntime/issues/21292
-
----
-
-### 5. 缺少编译依赖
-
-**错误**：
-```
-缺少编译 IBus 引擎依赖所需的系统库
-```
-
-**原因**：缺少build-essential、pkg-config、cairo、gobject-introspection等开发库
-
-**解决方案**：
-
-**Debian/Ubuntu**：
-```bash
-sudo apt install build-essential pkg-config libcairo2-dev libgirepository1.0-dev
-```
-
-**Fedora/RHEL**：
-```bash
-sudo dnf install gcc-c++ pkgconfig cairo-devel gobject-introspection-devel
-```
-
-**Arch**：
-```bash
-sudo pacman -S base-devel pkg-config cairo gobject-introspection
-```
-
----
-
-### 6. Rime开发库缺失
-
-**错误**：
-```
-pyrime 安装失败
-找不到可用的 Rime 配置目录
-```
-
-**原因**：缺少 `librime-devel` 或 `librime-dev` 系统包
-
-**解决方案**：
-
-**Fedora/RHEL**：
-```bash
-sudo dnf install librime-devel ibus-rime
-```
-
-**Debian/Ubuntu**：
-```bash
-sudo apt install librime-dev ibus-rime
-```
-Ubuntu 22.04 官方源的 librime-dev/ibus-rime 版本偏旧，必要时请卸载后手动编译安装。
-
-**Arch**：
-```bash
-sudo pacman -S librime ibus-rime
-```
-
-然后重新安装pyrime：
-```bash
-pip install --force-reinstall pyrime
-```
-
----
-
-### 7. IBus组件安装问题（GNOME）
-
-**症状**：安装后在输入法列表中找不到VoCoType
-
-**原因**：GNOME要求IBus组件安装在系统目录 `/usr/share/ibus/component/`，用户级安装不被识别
-
-**解决方案**：
-使用sudo安装到系统目录：
-```bash
-sudo cp ~/.local/share/ibus/component/vocotype.xml /usr/share/ibus/component/
-```
-
-然后重启IBus：
-```bash
-ibus restart
-```
-
----
-
-### 8. Fcitx 5编译失败
-
-**错误**：
-```
-CMake Error: Could not find Fcitx5Core
-nlohmann-json not found
-```
-
-**原因**：缺少Fcitx 5开发库或nlohmann-json
-
-**解决方案**：
-
-**Debian/Ubuntu**：
-```bash
-sudo apt install cmake pkg-config libfcitx5-dev nlohmann-json3-dev
-```
-
-**Fedora**：
-```bash
-sudo dnf install cmake pkgconfig fcitx5-devel json-devel
-```
-
-**Arch**：
-```bash
-sudo pacman -S cmake pkgconfig fcitx5 nlohmann-json
-```
-
-验证：
-```bash
-pkg-config --exists Fcitx5Core && echo "OK"
-pkg-config --exists nlohmann_json && echo "OK"
-```
-
----
-
-### 9. Fcitx 5后端服务无法启动
-
-**错误**：
-```
-Backend 无法启动
-/tmp/vocotype-fcitx5.sock not found
-```
-
-**原因**：systemd服务未启动或Python依赖缺失
-
-**解决方案**：
-
-1. 检查服务状态：
-   ```bash
-   systemctl --user status vocotype-fcitx5-backend.service
-   journalctl --user -u vocotype-fcitx5-backend.service -f
-   ```
-
-2. 验证依赖：
-   ```bash
-   ~/.local/share/vocotype-fcitx5/.venv/bin/python -c "import pyrime; print('OK')"
-   ```
-
-3. 启用并启动服务：
-   ```bash
-   systemctl --user enable vocotype-fcitx5-backend.service
-   systemctl --user start vocotype-fcitx5-backend.service
-   ```
-
----
-
-## 音频和识别问题
-
-### 10. 音频设备未检测到
-
-**错误**：
-```
-无法创建音频输入流
-```
-
-**原因**：
-- PortAudio库未安装
-- 音频设备ID配置错误
-- 麦克风权限问题
-
-**解决方案**：
-
-1. 安装PortAudio：
-   ```bash
-   # Debian/Ubuntu
-   sudo apt install libportaudio2
-
-   # Fedora
-   sudo dnf install portaudio
-   ```
-
-2. 重新配置音频设备：
-   ```bash
-   python scripts/setup-audio.py
-   ```
-
-3. 检查可用设备：
-   ```bash
-   python -c "import sounddevice; print(sounddevice.query_devices())"
-   ```
-
-4. 验证麦克风权限（系统设置）
-
----
-
-### 11. FunASR模型加载失败
-
-**错误**：
-```
-ASR模型加载失败
-ASR 模型目录缺少 model.onnx
-```
-
-**原因**：
-- 网络连接慢，首次下载模型超时（~500MB）
-- 磁盘空间不足
-- 模型缓存损坏
-
-**解决方案**：
-
-1. 检查磁盘空间：
-   ```bash
-   df -h ~/.cache/
-   ```
-
-2. 清除模型缓存并重试：
-   ```bash
-   rm -rf ~/.cache/modelscope/
-   ```
-
-3. 检查日志：
-   ```bash
-   tail -f ~/.local/share/vocotype/ibus.log
-   ```
-
-4. 确保网络连接稳定，模型下载可能需要几分钟
-
----
-
-### 12. 音频队列溢出
-
-**警告**：
-```
-音频队列已满，丢弃音频帧
-```
-
-**原因**：系统负载高，音频缓冲区处理不及时
-
-**解决方案**：
-- 这是正常的保护机制，防止内存溢出
-- 如果频繁出现，考虑：
-  - 关闭其他占用CPU的程序
-  - 增加系统内存（推荐8GB+）
-  - 检查是否有后台进程占用资源
-
----
-
-## 调试指南
-
-### 日志位置
-
-**默认位置**：
-- IBus版本：`~/.local/share/vocotype/ibus.log`
-- Fcitx 5版本：默认仅输出到 stderr；启用文件日志后写入 `~/.local/share/vocotype-fcitx5/logs/`
-
-**Fcitx 5 启用文件日志**：
-在 `~/.config/vocotype/fcitx5-backend.json` 添加：
 ```json
 {
-  "logging": {
-    "file": true,
-    "dir": "logs",
-    "level": "INFO"
+  "ui": {
+    "external_status": true,
+    "status_style": "notification"
   }
 }
 ```
 
-**自定义位置（IBus）**：
-```bash
-export VOCOTYPE_LOG_FILE="/path/to/custom.log"
-```
+`notification` 不在快捷键主路径创建 GTK 窗口。Overlay v2 仍是默认不启用的候选功能；不应为了修复通知而启动它。
 
-### 关键日志模式
-
-#### Session生命周期
-```
-Session ID: <id> created, active sessions: <count>
-Rime session <id> released on disable, active sessions: <count>
-```
-
-#### 按键处理
-```
-Key event: keyval=<val>, keycode=<code>, state=<state>
-Rime process_key: keyval=<val> mask=<mask> handled=<bool>
-```
-
-#### 错误信息
-```
-ERROR - <error message>
-Failed to <operation>
-```
-
-### 使用日志分析脚本
-
-VoCoType提供了交互式日志分析工具：
+只读性能诊断：
 
 ```bash
-./cc-gen-script/analyze-rime-logs.sh
+vocotype-diagnostics benchmark --count 200
+vocotype-diagnostics performance
 ```
 
-**功能**：
-1. 查看session生命周期
-2. 查看错误日志
-3. 查看按键处理日志
-4. 查看编码问题
-5. Session统计
-6. 实时监控
-7. 查看完整日志
+`performance` 只读取分模式数字延迟，不读取识别文字。
 
-**实时监控示例**：
+## 候选版如何在不替换当前输入法的情况下测试
+
 ```bash
-./cc-gen-script/analyze-rime-logs.sh
-# 选择选项 6 进入实时监控模式
+scripts/candidate-lab.sh --plan
+scripts/candidate-lab.sh --smoke --yes
+scripts/candidate-lab.sh --launch --yes
 ```
 
-### 验证步骤
+- `--plan` 只读显示隔离边界。
+- `--smoke` 启动私有 D-Bus/IBus 并验证候选引擎，不开麦克风。
+- `--launch` 打开临时候选输入框，需用户显式确认。
+- 默认不复制 AI 凭据；只有显式加 `--with-ai` 才复制到一次性目录。
 
-#### 1. 检查session管理
+实验室不向桌面 IBus 注册、不重启、不切换当前输入源，也不启用 Overlay v2。
+
+## Rime 拼音输入异常
+
+先确认安装时选择的是“语音 + Rime”版本。纯语音模式不处理拼音按键，这不影响 `Alt+1～Alt+5`。
+
+只读检查：
+
 ```bash
-grep "active sessions:" ~/.local/share/vocotype/ibus.log | tail -10
+vocotype-diagnostics verify-install
+grep -i "rime" ~/.local/share/vocotype/ibus.log | tail -30
 ```
-应该看到session被正确创建和释放。
 
-#### 2. 检查按键处理
-```bash
-grep "handled=" ~/.local/share/vocotype/ibus.log | tail -20
-```
-应该看到大部分按键 `handled=True`。
+如果 Rime 不可用，不要通过启动 Fcitx5 尝试修复。保留日志与安装验收结果，再使用 IBus 安装器的完整模式修复依赖。
 
-#### 3. 检查编码问题
-```bash
-grep -i "decode\|schema" ~/.local/share/vocotype/ibus.log
-```
-不应该看到decode错误。
+## Python 和系统依赖
 
-#### 4. 检查错误日志
+VoCoType 当前支持 Python 3.11–3.12。优先让安装器管理项目或用户级虚拟环境，不要将生产启动器指向未经验收的系统 Python。
+
+常见系统包：
+
 ```bash
-grep -E "ERROR|Failed" ~/.local/share/vocotype/ibus.log
+# Fedora / RHEL
+sudo dnf install portaudio gobject-introspection-devel cairo-devel
+
+# Debian / Ubuntu
+sudo apt install libportaudio2 libgirepository1.0-dev libcairo2-dev
 ```
-查看是否有未解决的错误。
+
+需要 Rime 时还需要发行版对应的 `librime-devel` / `librime-dev` 与 `ibus-rime`。安装系统包是外部写操作，应在确认发行版和包名后手工执行。
+
+## 日志与求助
+
+IBus 日志默认位于：
+
+```text
+~/.local/share/vocotype/ibus.log
+```
+
+查看最近错误：
+
+```bash
+grep -i "error\|failed\|warning" ~/.local/share/vocotype/ibus.log | tail -40
+```
+
+求助时建议附上：
+
+1. 操作系统、桌面环境和 IBus 版本
+2. `vocotype-diagnostics doctor` 结果
+3. `vocotype-diagnostics verify-install` 结果
+4. 去除个人路径后的最近错误日志
+5. 发生问题的快捷键、应用和操作步骤
+
+不要附上 `secrets.json`、API Key、录音文件或未经检查的完整语音历史。
 
 ---
 
-## 其他问题
-
-### 13. 内存占用高
-
-**症状**：识别时内存占用~700MB
-
-**原因**：
-- FunASR模型较大
-- 音频缓冲区占用
-- librosa初始化开销
-
-**解决方案**：
-- 这是正常现象，推荐8GB+内存
-- 模型已在初始化时预热，避免首次使用延迟
-- 监控内存：`free -h` 或 `top`
-
----
-
-### 14. 配置文件问题
-
-**错误**：
-```
-音频配置文件不存在
-```
-
-**原因**：首次设置未完成或配置目录权限问题
-
-**解决方案**：
-1. 重新运行音频设置：
-   ```bash
-   python scripts/setup-audio.py
-   ```
-
-2. 检查配置目录权限：
-   ```bash
-   ls -la ~/.config/vocotype/
-   ```
-
-3. 手动创建目录（如需要）：
-   ```bash
-   mkdir -p ~/.config/vocotype/
-   ```
-
-**提示**：
-`~/.config/vocotype/audio.conf` 现在支持 `device_name`，用于避免设备编号变化带来的失效：
-```ini
-[audio]
-device_name = USB Composite Device
-sample_rate = 48000
-```
-如果仍使用旧的 `device_id`，也会兼容读取。
-
----
-
-## 获取帮助
-
-如果以上方案无法解决问题：
-
-1. **查看完整日志**：
-   ```bash
-   less ~/.local/share/vocotype/ibus.log
-   ```
-
-2. **使用日志分析脚本**：
-   ```bash
-   ./cc-gen-script/analyze-rime-logs.sh
-   ```
-
-3. **提交Issue**：
-   - 包含错误信息
-   - 包含相关日志片段
-   - 说明操作系统和Python版本
-
----
-
-**最后更新**：2026-01-09
+最后更新：2026-07-28

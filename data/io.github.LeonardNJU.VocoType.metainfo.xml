@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.LeonardNJU.VocoType</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
+  <name>VoCoType</name>
+  <name xml:lang="zh-CN">VoCoType</name>
+  <summary>Private, configurable voice input for the Linux desktop</summary>
+  <summary xml:lang="zh-CN">面向 Linux 桌面的私密、可配置语音输入法</summary>
+  <description>
+    <p>VoCoType is an IBus voice input method with five purpose-built keyboard modes, safe configuration management, local diagnostics, and optional AI-assisted rewriting.</p>
+    <p xml:lang="zh-CN">VoCoType 是一款 IBus 语音输入法，提供五种专用快捷键模式、安全配置、本地诊断，以及可选的 AI 润色能力。</p>
+    <ul>
+      <li>Fast dictation, long-form polishing, and an auto-submit conversation mode</li>
+      <li>Selection-aware Ask AI and voice translation modes</li>
+      <li>Private history, workflow rules, correction rules, and human-readable diagnostics</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.LeonardNJU.VocoType.desktop</launchable>
+  <icon type="stock">io.github.LeonardNJU.VocoType</icon>
+  <categories>
+    <category>Utility</category>
+    <category>Accessibility</category>
+  </categories>
+  <keywords>
+    <keyword>voice</keyword>
+    <keyword>dictation</keyword>
+    <keyword>input method</keyword>
+    <keyword xml:lang="zh-CN">语音输入</keyword>
+    <keyword xml:lang="zh-CN">输入法</keyword>
+  </keywords>
+  <url type="homepage">https://github.com/zhaotaq/VocoType-linux</url>
+  <url type="bugtracker">https://github.com/zhaotaq/VocoType-linux/issues</url>
+  <developer id="io.github.leonardnju">
+    <name>VoCoType contributors</name>
+  </developer>
+  <provides>
+    <binary>vocotype-settings</binary>
+    <id>org.vocotype.IBus.VoCoType</id>
+  </provides>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="2.4.0-rc.3" date="2026-07-29" type="development">
+      <description>
+        <p>Candidate release with contextual Rime ranking, opt-in physical-keyboard correction, and isolated private-IBus verification.</p>
+      </description>
+    </release>
+  </releases>
+</component>

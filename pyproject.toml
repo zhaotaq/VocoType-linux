@@ -8,9 +8,13 @@ dynamic = ["version"]
 description = "Linux IBus voice input method for VoCoType"
 readme = { file = "readme.md", content-type = "text/markdown" }
 requires-python = ">=3.11,<3.13"
-license = { file = "LICENSE" }
+license = "GPL-3.0-only"
+license-files = ["LICENSE"]
 authors = [
-  { name = "VoCoType" }
+  { name = "LeonardNJU and VoCoType contributors" }
+]
+maintainers = [
+  { name = "zhaotaq" }
 ]
 dependencies = [
   "sounddevice==0.5.2",
@@ -40,17 +44,33 @@ slm = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/vocotype"
+Homepage = "https://github.com/zhaotaq/VocoType-linux"
+Issues = "https://github.com/zhaotaq/VocoType-linux/issues"
 
 [project.scripts]
 vocotype-ibus = "ibus.main:main"
 vocotype-download-models = "app.download_models:main"
+vocotype-settings = "app.settings_app:main"
+vocotype-diagnostics = "app.diagnostics:main"
 
 [tool.setuptools]
 py-modules = ["vocotype_version"]
+
+[tool.setuptools.package-data]
+app = ["prompts/*.txt"]
+
+[tool.setuptools.data-files]
+"share/applications" = ["data/io.github.LeonardNJU.VocoType.desktop"]
+"share/metainfo" = ["data/io.github.LeonardNJU.VocoType.metainfo.xml"]
+"share/icons/hicolor/scalable/apps" = ["data/icons/hicolor/scalable/apps/io.github.LeonardNJU.VocoType.svg"]
 
 [tool.setuptools.packages.find]
 include = ["app*", "ibus*"]
 
 [tool.setuptools.dynamic]
 version = { attr = "vocotype_version.__version__" }
+
+[tool.pytest.ini_options]
+filterwarnings = [
+  'ignore:GLib.unix_signal_add_full is deprecated; use GLibUnix.signal_add_full instead:gi.PyGIDeprecationWarning',
+]

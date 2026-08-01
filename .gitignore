@@ -17,3 +17,17 @@ cc-gen-doc
 CLAUDE.md
 cc-gen-doc
 cc-gen-script
+
+# Local credentials and per-user runtime configuration
+.env
+.env.*
+!.env.example
+secrets.json
+ibus.json
+dictation-history.json
+
+# Downloaded language models and local Rime deployment helpers
+*.gram
+scripts/deploy_rime
+scripts/deploy_rime.c
+scripts/deploy_rime.py

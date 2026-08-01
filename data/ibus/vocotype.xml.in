@@ -6,7 +6,7 @@
     <version>VOCOTYPE_VERSION</version>
     <author>VoCoType</author>
     <license>GPL</license>
-    <homepage>https://github.com/vocotype</homepage>
+    <homepage>https://github.com/zhaotaq/VocoType-linux</homepage>
     <textdomain>vocotype</textdomain>
     <engines>
         <engine>
@@ -15,8 +15,9 @@
             <license>GPL</license>
             <author>VoCoType</author>
             <layout>default</layout>
+            <icon>io.github.LeonardNJU.VocoType</icon>
             <longname>VoCoType Voice Input</longname>
-            <description>Push-to-Talk Voice Input (F9)</description>
+            <description>Voice Input (Alt+1 normal, Alt+2 polished, Alt+3 send)</description>
             <rank>50</rank>
             <symbol>🎤</symbol>
         </engine>

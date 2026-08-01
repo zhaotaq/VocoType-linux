@@ -52,6 +52,14 @@ resolve_python_cmd() {
     command -v "$py" 2>/dev/null || return 1
 }
 
+escape_sed_replacement() {
+    local value="$1"
+    value=${value//\\/\\\\}
+    value=${value//&/\\&}
+    value=${value//|/\\|}
+    printf '%s' "$value"
+}
+
 get_python_version() {
     "$1" -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')" 2>/dev/null
 }
@@ -124,11 +132,13 @@ write_slm_config_json() {
     local enable_thinking="${13}"
     local api_key="${14}"
 
-    "$python_bin" - "$config_file" "$enabled" "$provider" "$endpoint" "$model" "$local_model" "$local_python" "$timeout_ms" "$min_chars" "$max_tokens" "$warmup_timeout_ms" "$enable_thinking" "$api_key" << 'PY'
+    PYTHONPATH="$PROJECT_DIR${PYTHONPATH:+:$PYTHONPATH}" "$python_bin" - "$config_file" "$enabled" "$provider" "$endpoint" "$model" "$local_model" "$local_python" "$timeout_ms" "$min_chars" "$max_tokens" "$warmup_timeout_ms" "$enable_thinking" << 'PY' 3<<<"$api_key"
 import json
 import os
 import sys
 from typing import Any
+from app.secret_store import DEFAULT_SECRET_PATH, SLM_API_KEY_NAME, normalize_secret_path, write_secret
+from app.settings_manager import UserConfigStore
 
 
 def load_json(path: str) -> dict[str, Any]:
@@ -154,7 +164,11 @@ min_chars = int(sys.argv[9])
 max_tokens = int(sys.argv[10])
 warmup_timeout_ms = int(sys.argv[11])
 enable_thinking = bool(int(sys.argv[12]))
-api_key = sys.argv[13]
+# Read the credential through an inherited private file descriptor rather than
+# argv, so it cannot appear in ordinary process listings.
+api_key = os.fdopen(3, "r", closefd=False).read()
+if api_key.endswith("\n"):
+    api_key = api_key[:-1]
 
 cfg = load_json(target)
 slm = cfg.get("slm", {})
@@ -174,15 +188,17 @@ slm.update(
         "min_chars": min_chars,
         "max_tokens": max_tokens,
         "enable_thinking": enable_thinking,
-        "api_key": api_key,
     }
 )
+slm.pop("api_key", None)
+if api_key.strip():
+    secret_path = normalize_secret_path(
+        str(slm.get("api_key_file", "") or DEFAULT_SECRET_PATH)
+    )
+    write_secret(secret_path, SLM_API_KEY_NAME, api_key.strip())
+    slm["api_key_file"] = str(secret_path)
 cfg["slm"] = slm
-
-os.makedirs(os.path.dirname(target), exist_ok=True)
-with open(target, "w", encoding="utf-8") as f:
-    json.dump(cfg, f, ensure_ascii=False, indent=2)
-    f.write("\n")
+UserConfigStore(target).save(cfg)
 PY
 }
 
@@ -235,6 +251,7 @@ PY
 INSTALL_DIR="$HOME/.local/share/vocotype"
 COMPONENT_DIR="$HOME/.local/share/ibus/component"
 LIBEXEC_DIR="$HOME/.local/libexec"
+APPLICATIONS_DIR="$HOME/.local/share/applications"
 
 # SLM 可选配置（默认关闭）
 ENABLE_SLM=0
@@ -346,7 +363,7 @@ esac
 
 echo ""
 
-echo "是否启用长句 SLM 润色（Shift+F9）？"
+echo "是否启用长句 SLM 润色（Alt+2）？"
 echo "  [1] 不启用（默认）- 不安装 SLM 模型，保持最低资源占用"
 echo "  [2] 启用 - 配置 SLM 润色"
 echo ""
@@ -357,7 +374,7 @@ case "$SLM_CHOICE" in
         echo ""
         echo "您选择启用 SLM 润色。"
         echo "请选择 SLM 运行方式："
-        echo "  [1] 本地一次性加载（推荐）：按下 Shift+F9 预加载，润色后释放"
+        echo "  [1] 本地一次性加载（推荐）：按下 Alt+2 开始录音时预加载，润色后释放"
         echo "  [2] 远程 HTTP 服务：调用已有 endpoint（OpenAI 兼容）"
         read -r -p "请输入选项 (默认 1): " SLM_PROVIDER_CHOICE
 
@@ -399,7 +416,7 @@ case "$SLM_CHOICE" in
         ENABLE_SLM=0
         SLM_API_KEY=""
         echo ""
-        echo "已禁用 SLM 润色（Shift+F9 不会触发润色）。"
+        echo "已禁用 SLM 润色（Alt+2 不会触发润色）。"
         ;;
 esac
 
@@ -505,6 +522,7 @@ echo "[1/6] 创建安装目录与 Python 环境..."
 mkdir -p "$INSTALL_DIR"
 mkdir -p "$COMPONENT_DIR"
 mkdir -p "$LIBEXEC_DIR"
+mkdir -p "$APPLICATIONS_DIR"
 
 if [ "$USE_SYSTEM_PYTHON" != "1" ] && [ ! -x "$PYTHON" ]; then
     VENV_DIR="$(dirname "$PYTHON")/.."
@@ -799,6 +817,12 @@ if [ "$ENABLE_SLM" = "1" ] && [ "$SLM_PROVIDER" = "local_ephemeral" ] && [ "$SLM
     fi
 fi
 
+echo "执行部署前只读检查..."
+PYTHONPATH="$PROJECT_DIR${PYTHONPATH:+:$PYTHONPATH}" \
+    "$PYTHON" -m app.deployment \
+    --project-dir "$PROJECT_DIR" \
+    --preflight
+
 # 2. 音频设备配置
 echo "[2/6] 音频设备配置..."
 
@@ -838,6 +862,17 @@ echo ""
 # 写入 IBus 运行时 SLM 配置
 echo "[可选] 写入 SLM 配置..."
 IBUS_RUNTIME_CONFIG="$HOME/.config/vocotype/ibus.json"
+# 先迁移已有旧版内嵌密钥，避免本次安装写入新配置时把唯一凭据覆盖掉。
+if [ -f "$IBUS_RUNTIME_CONFIG" ]; then
+    PYTHONPATH="$PROJECT_DIR" "$PYTHON" - "$IBUS_RUNTIME_CONFIG" << 'PY'
+import sys
+from app.settings_manager import migrate_inline_api_key
+
+result = migrate_inline_api_key(sys.argv[1])
+if result.migrated:
+    print(f"✓ 已迁移已有 API 密钥: source={result.credential_source}")
+PY
+fi
 write_slm_config_json \
     "$IBUS_RUNTIME_CONFIG" \
     "$PYTHON" \
@@ -853,38 +888,20 @@ write_slm_config_json \
     "$SLM_WARMUP_TIMEOUT_MS" \
     "$SLM_ENABLE_THINKING" \
     "$SLM_API_KEY"
+chmod 600 "$IBUS_RUNTIME_CONFIG"
 echo "✓ 已写入配置: $IBUS_RUNTIME_CONFIG"
 
-# 3. 复制项目文件
-echo "[3/6] 复制项目文件..."
-cp -r "$PROJECT_DIR/app" "$INSTALL_DIR/"
-cp -r "$PROJECT_DIR/ibus" "$INSTALL_DIR/"
-cp "$PROJECT_DIR/vocotype_version.py" "$INSTALL_DIR/"
-
-# 4. 创建启动脚本
-echo "[4/6] 创建启动脚本..."
-cat > "$LIBEXEC_DIR/ibus-engine-vocotype" << 'LAUNCHER'
-#!/bin/bash
-# VoCoType IBus Engine Launcher
-
-VOCOTYPE_HOME="$HOME/.local/share/vocotype"
-PROJECT_DIR="VOCOTYPE_PROJECT_DIR"
-
-# 使用项目虚拟环境Python
-PYTHON="VOCOTYPE_PYTHON"
-
-export PYTHONPATH="$VOCOTYPE_HOME:$PYTHONPATH"
-export PYTHONIOENCODING=UTF-8
-export VOCOTYPE_LOG_FILE="$HOME/.local/share/vocotype/ibus.log"
-
-exec $PYTHON "$VOCOTYPE_HOME/ibus/main.py" "$@"
-LAUNCHER
-
-# 替换项目目录路径
-sed -i "s|VOCOTYPE_PROJECT_DIR|$PROJECT_DIR|g" "$LIBEXEC_DIR/ibus-engine-vocotype"
-sed -i "s|VOCOTYPE_PYTHON|$PYTHON|g" "$LIBEXEC_DIR/ibus-engine-vocotype"
-chmod +x "$LIBEXEC_DIR/ibus-engine-vocotype"
-
+# 3/4. 事务式部署项目文件、启动器和设置入口。所有内容会先暂存并
+# 校验；任意用户级目标替换失败时，已替换的目标会自动恢复。
+echo "[3/6] 事务式部署项目文件..."
+PYTHONPATH="$PROJECT_DIR${PYTHONPATH:+:$PYTHONPATH}" \
+    "$PYTHON" -m app.deployment \
+    --project-dir "$PROJECT_DIR" \
+    --install-dir "$INSTALL_DIR" \
+    --libexec-dir "$LIBEXEC_DIR" \
+    --applications-dir "$APPLICATIONS_DIR" \
+    --python "$PYTHON"
+echo "[4/6] 启动器与设置入口已通过事务式部署..."
 # 5. 配置 Rime 集成（如果启用）
 if [ "$ENABLE_RIME" = "1" ]; then
     echo "[5/6] 配置 Rime 集成..."
@@ -938,6 +955,7 @@ fi
 # 6. 安装IBus组件文件
 echo "[6/6] 安装IBus组件配置..."
 EXEC_PATH="$LIBEXEC_DIR/ibus-engine-vocotype"
+EXEC_PATH_SED=$(escape_sed_replacement "$EXEC_PATH")
 VOCOTYPE_VERSION="2.2.0"
 if VOCOTYPE_VERSION=$(PYTHONPATH="$PROJECT_DIR" "$PYTHON" - << 'PY'
 from vocotype_version import __version__
@@ -965,30 +983,92 @@ if [ "$XDG_CURRENT_DESKTOP" = "GNOME" ] || \
     USE_SYSTEM_COMPONENT=1
 fi
 
-if [ "$USE_SYSTEM_COMPONENT" = "1" ]; then
-    sed -e "s|VOCOTYPE_EXEC_PATH|$EXEC_PATH|g" \
-        -e "s|VOCOTYPE_VERSION|$VOCOTYPE_VERSION|g" \
-        "$PROJECT_DIR/data/ibus/vocotype.xml.in" > "/tmp/vocotype.xml"
+COMPONENT_BACKUP=""
+COMPONENT_TARGET=""
+COMPONENT_EXISTED=0
 
-    if sudo cp "/tmp/vocotype.xml" "$SYSTEM_COMPONENT_DIR/vocotype.xml"; then
+restore_component() {
+    if [ "$COMPONENT_EXISTED" = "1" ] && [ -f "$COMPONENT_BACKUP" ]; then
+        if [ "$USE_SYSTEM_COMPONENT" = "1" ]; then
+            sudo install -m 0644 "$COMPONENT_BACKUP" "$COMPONENT_TARGET"
+        else
+            install -m 0644 "$COMPONENT_BACKUP" "$COMPONENT_TARGET"
+        fi
+    elif [ "$COMPONENT_EXISTED" = "0" ] && [ -n "$COMPONENT_TARGET" ]; then
+        if [ "$USE_SYSTEM_COMPONENT" = "1" ]; then
+            sudo rm -f "$COMPONENT_TARGET"
+        else
+            rm -f "$COMPONENT_TARGET"
+        fi
+    fi
+}
+
+if [ "$USE_SYSTEM_COMPONENT" = "1" ]; then
+    VOCOTYPE_VERSION_SED=$(escape_sed_replacement "$VOCOTYPE_VERSION")
+    TEMP_COMPONENT=$(mktemp "${TMPDIR:-/tmp}/vocotype.xml.XXXXXX")
+    sed -e "s|VOCOTYPE_EXEC_PATH|$EXEC_PATH_SED|g" \
+        -e "s|VOCOTYPE_VERSION|$VOCOTYPE_VERSION_SED|g" \
+        "$PROJECT_DIR/data/ibus/vocotype.xml.in" > "$TEMP_COMPONENT"
+
+    COMPONENT_TARGET="$SYSTEM_COMPONENT_DIR/vocotype.xml"
+    COMPONENT_BACKUP="$INSTALL_DIR/.vocotype.xml.system-backup.$$"
+    if [ -f "$COMPONENT_TARGET" ]; then
+        COMPONENT_EXISTED=1
+        install -m 0600 "$COMPONENT_TARGET" "$COMPONENT_BACKUP"
+    fi
+
+    if sudo install -m 0644 "$TEMP_COMPONENT" "$COMPONENT_TARGET"; then
         echo "✓ IBus 组件已安装到 $SYSTEM_COMPONENT_DIR"
-        rm -f "/tmp/vocotype.xml"
+        rm -f "$TEMP_COMPONENT"
     else
+        restore_component || true
+        PENDING_COMPONENT="$INSTALL_DIR/vocotype.xml.pending"
+        install -m 0600 "$TEMP_COMPONENT" "$PENDING_COMPONENT"
+        rm -f "$TEMP_COMPONENT"
         echo ""
         echo "❌ 无法安装到系统目录（需要 sudo 权限）"
         echo ""
-        echo "组件文件已保存到 /tmp/vocotype.xml"
+        echo "组件文件已安全保存到 $PENDING_COMPONENT"
         echo "请使用有 sudo 权限的用户执行以下命令："
-        echo "  sudo cp /tmp/vocotype.xml $SYSTEM_COMPONENT_DIR/"
+        echo "  sudo install -m 0644 $PENDING_COMPONENT $SYSTEM_COMPONENT_DIR/vocotype.xml"
         echo ""
         echo "然后重新运行安装脚本完成剩余配置。"
         exit 1
     fi
 else
     mkdir -p "$COMPONENT_DIR"
-    sed -e "s|VOCOTYPE_EXEC_PATH|$EXEC_PATH|g" \
-        -e "s|VOCOTYPE_VERSION|$VOCOTYPE_VERSION|g" \
-        "$PROJECT_DIR/data/ibus/vocotype.xml.in" > "$COMPONENT_DIR/vocotype.xml"
+    VOCOTYPE_VERSION_SED=$(escape_sed_replacement "$VOCOTYPE_VERSION")
+    COMPONENT_TARGET="$COMPONENT_DIR/vocotype.xml"
+    COMPONENT_BACKUP="$INSTALL_DIR/.vocotype.xml.user-backup.$$"
+    if [ -f "$COMPONENT_TARGET" ]; then
+        COMPONENT_EXISTED=1
+        install -m 0600 "$COMPONENT_TARGET" "$COMPONENT_BACKUP"
+    fi
+    TEMP_COMPONENT=$(mktemp "$COMPONENT_DIR/.vocotype.xml.stage.XXXXXX")
+    sed -e "s|VOCOTYPE_EXEC_PATH|$EXEC_PATH_SED|g" \
+        -e "s|VOCOTYPE_VERSION|$VOCOTYPE_VERSION_SED|g" \
+        "$PROJECT_DIR/data/ibus/vocotype.xml.in" > "$TEMP_COMPONENT"
+    chmod 0644 "$TEMP_COMPONENT"
+    mv -f "$TEMP_COMPONENT" "$COMPONENT_TARGET"
+fi
+
+echo "执行安装后只读验收..."
+if ! PYTHONPATH="$INSTALL_DIR${PYTHONPATH:+:$PYTHONPATH}" \
+    "$PYTHON" -m app.diagnostics verify-install \
+    --system-component "$COMPONENT_TARGET"; then
+    echo "❌ 安装后验收失败，正在恢复原 IBus 组件"
+    restore_component || true
+    echo "用户级程序文件已完成事务式部署，但未重启 IBus；请根据上方检查结果处理后重试。"
+    exit 1
+fi
+rm -f "$COMPONENT_BACKUP"
+
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "$APPLICATIONS_DIR" >/dev/null 2>&1 || true
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -q -f -t "$HOME/.local/share/icons/hicolor" \
+        >/dev/null 2>&1 || true
 fi
 
 echo ""
@@ -1012,11 +1092,16 @@ echo "   设置 → 键盘 → 输入源 → +"
 echo "   → 滑到最底下点三个点(⋮)"
 echo "   → 搜索 'voco' → 中文 → VoCoType Voice Input"
 echo ""
+echo "设置工具：在应用菜单搜索 ‘VoCoType 设置与诊断’"
+echo "   或运行: $LIBEXEC_DIR/vocotype-settings"
+echo ""
 
 if [ "$ENABLE_RIME" = "1" ]; then
     echo "3. 使用方法（完整版）:"
     echo "   - 切换到VoCoType输入法"
-    echo "   - 语音输入：按住F9说话，松开后自动识别并输入"
+    echo "   - 普通语音：按 Alt+1 开始录音，再按 Alt+1 停止并输入"
+    echo "   - 润色语音：按 Alt+2 开始录音，再按 Alt+2 停止、识别并润色"
+    echo "   - 对话发送：按 Alt+3 开始录音，再按 Alt+3 停止、识别并自动回车"
     echo "   - 拼音输入：直接打字，Rime会显示候选词"
     echo ""
     echo "配置说明："
@@ -1026,7 +1111,9 @@ if [ "$ENABLE_RIME" = "1" ]; then
 else
     echo "3. 使用方法（纯语音版）:"
     echo "   - 切换到VoCoType输入法"
-    echo "   - 按住F9说话，松开后自动识别并输入"
+    echo "   - 普通语音：按 Alt+1 开始录音，再按 Alt+1 停止并输入"
+    echo "   - 润色语音：按 Alt+2 开始录音，再按 Alt+2 停止、识别并润色"
+    echo "   - 对话发送：按 Alt+3 开始录音，再按 Alt+3 停止、识别并自动回车"
     echo ""
     echo "提示："
     echo "   - 如需拼音输入，请安装并切换到其他拼音输入法（如 ibus-rime）"

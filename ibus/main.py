@@ -74,8 +74,8 @@ def _early_init_rime():
                 app_name="rime.vocotype",
             )
             _rime_api = API()
-            _rime_api.setup(_rime_traits)
-            _rime_api.initialize(_rime_traits)
+            # Traits.__post_init__ 已执行 setup + initialize；重复初始化
+            # librime 会增加启动竞态，且与 engine.py 的懒加载路径不一致。
             # 立即创建 session 以锁定配置
             _rime_session_id = _rime_api.create_session()
     except ImportError:
@@ -91,6 +91,8 @@ gi.require_version('IBus', '1.0')
 from gi.repository import IBus, GLib
 
 from app.logging_config import setup_logging
+from app.restart_state import clear_restart_required
+from app.desktop_identity import APPLICATION_ICON
 from ibus.factory import VoCoTypeFactory
 from ibus.engine import VoCoTypeEngine
 from vocotype_version import __version__
@@ -98,8 +100,18 @@ from vocotype_version import __version__
 logger = logging.getLogger(__name__)
 
 DEFAULT_IBUS_LOG_FILE = Path.home() / ".local" / "share" / "vocotype" / "ibus.log"
-IBUS_LOG_MAX_BYTES = 20 * 1024 * 1024
-IBUS_LOG_BACKUP_COUNT = 5
+IBUS_COMPONENT_NAME = (
+    os.environ.get("VOCOTYPE_IBUS_COMPONENT_NAME", "").strip()
+    or "org.vocotype.IBus.VoCoType"
+)
+IBUS_ENGINE_NAME = (
+    os.environ.get("VOCOTYPE_IBUS_ENGINE_NAME", "").strip()
+    or "vocotype"
+)
+# Keep enough diagnostics for failures without retaining an excessive history
+# of input-method metadata on a personal workstation.
+IBUS_LOG_MAX_BYTES = 10 * 1024 * 1024
+IBUS_LOG_BACKUP_COUNT = 3
 
 
 class VoCoTypeIMApp:
@@ -118,7 +130,14 @@ class VoCoTypeIMApp:
         self._factory = VoCoTypeFactory(self._bus)
 
         if exec_by_ibus:
-            self._bus.request_name("org.vocotype.IBus.VoCoType", 0)
+            reply = self._bus.request_name(IBUS_COMPONENT_NAME, 0)
+            logger.info(
+                "IBus component bus name requested: component=%s reply=%s",
+                IBUS_COMPONENT_NAME,
+                reply,
+            )
+            if os.environ.get("VOCOTYPE_CANDIDATE_LAB") == "1" and reply != 1:
+                raise RuntimeError("候选引擎未取得私有 IBus 组件名称")
         else:
             self._register_component()
 
@@ -127,29 +146,37 @@ class VoCoTypeIMApp:
     def _register_component(self):
         """注册IBus组件（调试用）"""
         component = IBus.Component.new(
-            "org.vocotype.IBus.VoCoType",
+            IBUS_COMPONENT_NAME,
             "VoCoType Voice Input Method",
             __version__,
             "GPL",
             "VoCoType",
-            "https://github.com/vocotype",
+            "https://github.com/zhaotaq/VocoType-linux",
             "",
             "vocotype"
         )
 
         engine = IBus.EngineDesc.new(
-            "vocotype",
+            IBUS_ENGINE_NAME,
             "VoCoType Voice Input",
-            "Push-to-Talk Voice Input (F9)",
+            "Voice Input (Alt+1 normal, Alt+2 polished, Alt+3 send)",
             "zh",
             "GPL",
             "VoCoType",
-            "",  # icon
+            APPLICATION_ICON,
             "default"
         )
 
         component.add_engine(engine)
-        self._bus.register_component(component)
+        registered = self._bus.register_component(component)
+        logger.info(
+            "IBus component registration: component=%s engine=%s registered=%s",
+            IBUS_COMPONENT_NAME,
+            IBUS_ENGINE_NAME,
+            registered,
+        )
+        if not registered:
+            raise RuntimeError("IBus 拒绝注册 VoCoType 组件")
 
     def run(self):
         """运行主循环"""
@@ -169,28 +196,35 @@ def print_xml():
     """输出引擎XML描述"""
     print('''<?xml version="1.0" encoding="utf-8"?>
 <component>
-    <name>org.vocotype.IBus.VoCoType</name>
+    <name>{component_name}</name>
     <description>VoCoType Voice Input Method</description>
     <exec>{exec_path} --ibus</exec>
     <version>{version}</version>
     <author>VoCoType</author>
     <license>GPL</license>
-    <homepage>https://github.com/vocotype</homepage>
+    <homepage>https://github.com/zhaotaq/VocoType-linux</homepage>
     <textdomain>vocotype</textdomain>
     <engines>
         <engine>
-            <name>vocotype</name>
+            <name>{engine_name}</name>
             <language>zh</language>
             <license>GPL</license>
             <author>VoCoType</author>
             <layout>default</layout>
+            <icon>{application_icon}</icon>
             <longname>VoCoType Voice Input</longname>
-            <description>Push-to-Talk Voice Input (F9)</description>
+            <description>Voice Input (Alt+1 normal, Alt+2 polished, Alt+3 send)</description>
             <rank>50</rank>
             <symbol>🎤</symbol>
         </engine>
     </engines>
-</component>'''.format(exec_path=os.path.abspath(__file__), version=__version__))
+</component>'''.format(
+        exec_path=os.path.abspath(__file__),
+        version=__version__,
+        component_name=IBUS_COMPONENT_NAME,
+        engine_name=IBUS_ENGINE_NAME,
+        application_icon=APPLICATION_ICON,
+    ))
 
 
 def main():
@@ -233,9 +267,21 @@ def main():
         os.environ.get("DISPLAY", ""),
         os.environ.get("WAYLAND_DISPLAY", ""),
     )
+    logger.info(
+        "IBus identity: component=%s engine=%s candidate_lab=%s",
+        IBUS_COMPONENT_NAME,
+        IBUS_ENGINE_NAME,
+        os.environ.get("VOCOTYPE_CANDIDATE_LAB", "0"),
+    )
 
     # 创建并运行应用
     app = VoCoTypeIMApp(exec_by_ibus=args.ibus)
+    try:
+        # Clear the marker only after the new process has connected to IBus;
+        # a failed startup must keep the user's restart warning visible.
+        clear_restart_required()
+    except OSError:
+        logger.debug("无法清除待重启标记", exc_info=True)
 
     try:
         app.run()

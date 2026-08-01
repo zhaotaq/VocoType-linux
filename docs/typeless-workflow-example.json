@@ -1,0 +1,94 @@
+{
+  "hotkeys": {
+    "ibus_ask_toggle": "Alt+4",
+    "ibus_translate_toggle": "Alt+5"
+  },
+  "ui": {
+    "external_status": true,
+    "status_style": "auto"
+  },
+  "slm": {
+    "prompt_profile": "safe",
+    "fallback_to_original": true,
+    "api_key_env": "VOCOTYPE_SLM_API_KEY",
+    "api_key_file": "~/.config/vocotype/secrets.json",
+    "glossary": [
+      "VoCoType",
+      "DeepSeek",
+      "FunASR",
+      "IBus",
+      "Wayland"
+    ]
+  },
+  "workflows": {
+    "enabled": true,
+    "default_profile": "safe",
+    "rules": [
+      {
+        "name": "terminal",
+        "match": {
+          "classes": [
+            "Alacritty",
+            "kitty",
+            "konsole",
+            "gnome-terminal"
+          ]
+        },
+        "profile": "code",
+        "glossary": [
+          "kubectl",
+          "systemctl",
+          "journalctl",
+          "VoCoType"
+        ]
+      },
+      {
+        "name": "code",
+        "match": {
+          "contains": [
+            "code/code",
+            "cursor/cursor",
+            "codex-desktop"
+          ]
+        },
+        "profile": "code"
+      },
+      {
+        "name": "chat",
+        "match": {
+          "contains": [
+            "telegram",
+            "slack",
+            "wechat"
+          ]
+        },
+        "profile": "chat"
+      }
+    ]
+  },
+  "voice_commands": {
+    "enabled": true
+  },
+  "corrections": {
+    "enabled": true,
+    "rules": [
+      {
+        "from": "深度西科",
+        "to": "DeepSeek"
+      },
+      {
+        "from": "vocotype",
+        "to": "VoCoType",
+        "case_sensitive": false,
+        "whole_word": true
+      }
+    ]
+  },
+  "assistant": {
+    "enabled": false,
+    "ask_requires_selection": true,
+    "translation_target": "English",
+    "max_source_chars": 12000,
+    "max_output_chars": 8000
+  }
+}

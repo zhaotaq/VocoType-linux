@@ -10,6 +10,12 @@ from typing import Optional
 import numpy as np
 import sounddevice as sd
 
+from app.audio_utils import (
+    InputDeviceDecision,
+    resolve_input_device,
+    resolve_system_input_device,
+)
+
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +41,10 @@ class AudioCapture:
         self._stream: Optional[sd.RawInputStream] = None
         self._lock = threading.Lock()
         self._running = False
+        self._callback_status_count = 0
+        self._input_overflow_count = 0
+        self._queue_dropped_frames = 0
+        self.device_decision: InputDeviceDecision | None = None
 
         self._block_size = int(self.sample_rate * self.block_ms / 1000)
         if self._block_size <= 0:
@@ -50,13 +60,34 @@ class AudioCapture:
                 return
 
             self.flush()
-            self._stream = self._create_stream(self.device)
+            self._callback_status_count = 0
+            self._input_overflow_count = 0
+            self._queue_dropped_frames = 0
+            decision = resolve_input_device(sd, self.device)
+            self.device_decision = decision
+            if not decision.available:
+                raise AudioCaptureError(decision.message)
             try:
+                self._stream = self._create_stream(decision.device)
                 self._stream.start()
-            except Exception:
-                self._stream.close()
-                self._stream = self._create_stream(self._fallback_device())
-                self._stream.start()
+            except Exception as primary_error:
+                if self._stream is not None:
+                    self._stream.close()
+                    self._stream = None
+                fallback = self._fallback_device(exclude=decision.device)
+                if fallback is None:
+                    raise AudioCaptureError(
+                        "所选麦克风无法启动，且没有其他可用输入设备"
+                    ) from primary_error
+                logger.warning("首选麦克风无法启动，临时尝试其他输入设备")
+                try:
+                    self._stream = self._create_stream(fallback)
+                    self._stream.start()
+                except Exception:
+                    if self._stream is not None:
+                        self._stream.close()
+                        self._stream = None
+                    raise
 
             self._running = True
             logger.info(
@@ -76,6 +107,13 @@ class AudioCapture:
             self._stream.close()
             self._stream = None
             self._running = False
+            if self._callback_status_count or self._queue_dropped_frames:
+                logger.warning(
+                    "录音期间音频缓冲异常: callback_status=%d input_overflow=%d queue_dropped=%d",
+                    self._callback_status_count,
+                    self._input_overflow_count,
+                    self._queue_dropped_frames,
+                )
             logger.info("音频采集已停止")
 
     def flush(self) -> None:
@@ -100,11 +138,26 @@ class AudioCapture:
             logger.error(msg)
             raise AudioCaptureError(msg) from exc
 
-    def _fallback_device(self) -> Optional[int]:
+    def _fallback_device(
+        self,
+        *,
+        exclude: int | str | None = None,
+    ) -> int | str | None:
         try:
+            default_device = resolve_system_input_device(sd)
+            if default_device is not None and default_device != exclude:
+                info = sd.query_devices(default_device)
+                if info.get("max_input_channels", 0) > 0:
+                    logger.info(
+                        "回退至系统默认输入设备 #%s (%s)",
+                        default_device,
+                        info.get("name", "unknown"),
+                    )
+                    return default_device
+
             devices = sd.query_devices()
             for idx, info in enumerate(devices):
-                if info.get("max_input_channels", 0) > 0:
+                if idx != exclude and info.get("max_input_channels", 0) > 0:
                     logger.warning(
                         "回退至输入设备 #%s (%s)", idx, info.get("name", "unknown")
                     )
@@ -115,12 +168,14 @@ class AudioCapture:
 
     def _callback(self, in_data, frames, time, status):  # type: ignore[override]
         if status:
-            logger.warning("音频流状态: %s", status)
+            # PortAudio callbacks are real-time sensitive. Do not perform I/O
+            # or format log strings here; summarize after the stream stops.
+            self._callback_status_count += 1
+            if bool(getattr(status, "input_overflow", False)):
+                self._input_overflow_count += 1
 
         frame = np.frombuffer(in_data, dtype=np.int16)
         try:
             self._queue.put_nowait(frame.copy())
         except queue.Full:
-            logger.warning("音频队列已满，丢弃音频帧")
-
-
+            self._queue_dropped_frames += 1

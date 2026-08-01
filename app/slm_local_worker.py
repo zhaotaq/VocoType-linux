@@ -88,10 +88,12 @@ def build_prompt(
     text: str,
     *,
     enable_thinking: bool,
+    user_prompt: str = "",
 ) -> str:
+    user_content = str(user_prompt or "").strip() or f"原文：{text}\n输出："
     messages = [
         {"role": "system", "content": system_prompt},
-        {"role": "user", "content": f"原文：{text}\n输出："},
+        {"role": "user", "content": user_content},
     ]
 
     apply_chat_template = getattr(tokenizer, "apply_chat_template", None)
@@ -110,7 +112,7 @@ def build_prompt(
                 add_generation_prompt=True,
             )
 
-    return f"{system_prompt}\n\n原文：{text}\n输出："
+    return f"{system_prompt}\n\n{user_content}"
 
 
 def run_polish(runtime: Runtime, request: Dict[str, Any]) -> Dict[str, Any]:
@@ -132,6 +134,7 @@ def run_polish(runtime: Runtime, request: Dict[str, Any]) -> Dict[str, Any]:
         system_prompt,
         text,
         enable_thinking=enable_thinking,
+        user_prompt=str(request.get("user_prompt", "")),
     )
     encoded = runtime.tokenizer(prompt, return_tensors="pt")
 

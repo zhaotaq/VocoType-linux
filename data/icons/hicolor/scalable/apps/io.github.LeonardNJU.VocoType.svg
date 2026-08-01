@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <title>VoCoType</title>
+  <desc>A microphone surrounded by responsive voice waves</desc>
+  <defs>
+    <linearGradient id="background" x1="18" y1="10" x2="112" y2="120" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#172554"/>
+      <stop offset="1" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="voice" x1="42" y1="30" x2="87" y2="101" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#67E8F9"/>
+      <stop offset="1" stop-color="#2DD4BF"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#background)"/>
+  <path d="M25 51v25M34 42v43M94 42v43M103 51v25" fill="none" stroke="#38BDF8" stroke-width="6" stroke-linecap="round" opacity="0.65"/>
+  <g>
+    <rect x="47" y="27" width="34" height="55" rx="17" fill="url(#voice)"/>
+    <path d="M39 63v2c0 14 11 25 25 25s25-11 25-25v-2" fill="none" stroke="#F8FAFC" stroke-width="7" stroke-linecap="round"/>
+    <path d="M64 90v13M51 104h26" fill="none" stroke="#F8FAFC" stroke-width="7" stroke-linecap="round"/>
+  </g>
+  <circle cx="91" cy="31" r="8" fill="#FB7185"/>
+</svg>

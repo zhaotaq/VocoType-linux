@@ -185,7 +185,7 @@ class RunResult:
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="对比 ASR-only(F9) 与 ASR+SLM(Shift+F9) 的延迟与资源开销"
+        description="对比 ASR-only 普通模式与 ASR+SLM 长句模式的延迟与资源开销"
     )
     parser.add_argument(
         "inputs",

@@ -2,6 +2,7 @@
 """VoCoType IBus Engine Factory"""
 
 import logging
+import re
 
 from gi.repository import IBus
 
@@ -26,7 +27,8 @@ class VoCoTypeFactory(IBus.Factory):
         """创建引擎实例"""
         logger.info(f"Creating engine for: {engine_name}")
         self._engine_count += 1
-        object_path = f"/org/freedesktop/IBus/Engine/{engine_name}/{self._engine_count}"
+        object_name = re.sub(r"[^A-Za-z0-9_]", "_", str(engine_name or "vocotype"))
+        object_path = f"/org/freedesktop/IBus/Engine/{object_name}/{self._engine_count}"
         engine = VoCoTypeEngine(self._bus, object_path)
         logger.info(f"Engine #{self._engine_count} created")
         return engine

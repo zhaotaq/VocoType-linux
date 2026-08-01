@@ -1,320 +1,271 @@
-#!/usr/bin/env python3
-"""VoCoType IBus 安装验证测试
+"""Hermetic installation checks for the IBus candidate.
 
-验证安装是否正确完成，特别是 Rime 集成部分。
+These tests stage a complete user installation below pytest's temporary
+directory. They never inspect, deploy, restart, or switch the production input
+method. Optional Rime support is exercised in a private subprocess when the
+binding and system data are available; otherwise its documented voice-only
+fallback contract is verified without skipping the test.
 """
 
+from __future__ import annotations
+
+from dataclasses import dataclass
+import importlib.util
+import json
 import os
-import sys
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import tomllib
+
+import pytest
+
+from app.deployment import DeploymentPaths, deploy_user_artifacts
+from app.desktop_identity import (
+    APPLICATION_ICON,
+    DESKTOP_FILENAME,
+    METAINFO_FILENAME,
+)
+from app.diagnostics import inspect_installation
+from vocotype_version import __version__
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@dataclass(frozen=True)
+class StagedInstall:
+    home: Path
+    paths: DeploymentPaths
+    component: Path
+
+
+def _shared_rime_dir() -> Path | None:
+    return next(
+        (
+            path
+            for path in (
+                Path("/usr/share/rime-data"),
+                Path("/usr/local/share/rime-data"),
+            )
+            if (path / "default.yaml").is_file()
+        ),
+        None,
+    )
+
+
+@pytest.fixture(scope="module")
+def staged_install(tmp_path_factory: pytest.TempPathFactory) -> StagedInstall:
+    home = tmp_path_factory.mktemp("vocotype-installed-home")
+    paths = DeploymentPaths(
+        project_dir=ROOT,
+        install_dir=home / ".local/share/vocotype",
+        libexec_dir=home / ".local/libexec",
+        applications_dir=home / ".local/share/applications",
+        python=str(ROOT / ".venv/bin/python"),
+    )
+    deploy_user_artifacts(paths)
+    component = home / ".local/share/ibus/component/vocotype.xml"
+    component.parent.mkdir(parents=True)
+    component_text = (
+        (ROOT / "data/ibus/vocotype.xml.in")
+        .read_text(encoding="utf-8")
+        .replace(
+            "VOCOTYPE_EXEC_PATH",
+            str(paths.libexec_dir / "ibus-engine-vocotype"),
+        )
+        .replace("VOCOTYPE_VERSION", __version__)
+    )
+    component.write_text(component_text, encoding="utf-8")
+    component.chmod(0o644)
+    return StagedInstall(home=home, paths=paths, component=component)
+
+
+def test_directory_structure_is_complete_in_isolated_home(staged_install: StagedInstall):
+    result = inspect_installation(
+        staged_install.home,
+        staged_install.component,
+    )
+
+    assert result["ok"] is True, result
+    assert all(result["checks"].values())
+    assert (staged_install.paths.install_dir / "app").is_dir()
+    assert (staged_install.paths.install_dir / "ibus").is_dir()
+    assert stat.S_IMODE(
+        (staged_install.paths.libexec_dir / "ibus-engine-vocotype").stat().st_mode
+    ) == 0o755
+    assert stat.S_IMODE(
+        (staged_install.paths.libexec_dir / "vocotype-settings").stat().st_mode
+    ) == 0o755
+
+
+def test_installed_desktop_identity_is_discoverable_and_renderable(
+    staged_install: StagedInstall,
+):
+    share = staged_install.paths.applications_dir.parent
+    desktop = staged_install.paths.applications_dir / DESKTOP_FILENAME
+    metainfo = share / "metainfo" / METAINFO_FILENAME
+    icon_root = share / "icons"
+
+    for command in ("desktop-file-validate", "appstreamcli"):
+        executable = shutil.which(command)
+        if executable is None:
+            continue
+        argv = [executable, str(desktop)]
+        if command == "appstreamcli":
+            argv = [executable, "validate", "--no-net", str(metainfo)]
+        result = subprocess.run(
+            argv,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            check=False,
+        )
+        assert result.returncode == 0, result.stdout
+
+    probe = subprocess.run(
+        [
+            staged_install.paths.python,
+            "-c",
+            (
+                "import gi; gi.require_version('Gtk','3.0'); "
+                "from gi.repository import Gtk; "
+                "ok,_=Gtk.init_check(); assert ok; "
+                f"theme=Gtk.IconTheme.get_default(); theme.append_search_path({str(icon_root)!r}); "
+                f"image=theme.load_icon({APPLICATION_ICON!r},64,0); "
+                "print(f'{image.get_width()}x{image.get_height()}')"
+            ),
+        ],
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env={**os.environ, "HOME": str(staged_install.home)},
+        check=False,
+    )
+    assert probe.returncode == 0, probe.stderr
+    assert probe.stdout.strip() == "64x64"
+
+
+def test_launcher_python_has_required_runtime_dependencies(staged_install: StagedInstall):
+    probe = subprocess.run(
+        [
+            staged_install.paths.python,
+            "-c",
+            (
+                "import gi; gi.require_version('IBus', '1.0'); "
+                "from gi.repository import IBus, GLib; "
+                "import numpy, sounddevice, soundfile; "
+                "print('runtime-ok')"
+            ),
+        ],
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env={**os.environ, "HOME": str(staged_install.home)},
+        check=False,
+    )
+
+    assert probe.returncode == 0, probe.stderr
+    assert probe.stdout.strip() == "runtime-ok"
+
+
+def test_rime_install_contract_supports_full_and_voice_only_modes():
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    optional = project["project"]["optional-dependencies"]
+    installer = (ROOT / "scripts/install-ibus.sh").read_text(encoding="utf-8")
+    engine = (ROOT / "ibus/engine.py").read_text(encoding="utf-8")
+
+    assert any(requirement.startswith("pyrime>=") for requirement in optional["rime"])
+    assert 'IBUS_RIME_BUILD="$IBUS_RIME_USER/build"' in installer
+    assert '"$IBUS_RIME_BUILD"/*.prism.bin' in installer
+    assert "Rime 功能将被禁用，VoCoType 将以纯语音模式运行" in installer
+    assert "user_data_dir=str(user_data_dir)" in engine
+    assert "log_dir=str(log_dir)" in engine
+    assert "字段位置与 .pyi 存根相反" not in engine
+
+
+def test_rime_binding_initializes_only_inside_private_home(tmp_path: Path):
+    home = tmp_path / "rime-home"
+    user_dir = home / ".config/vocotype/rime"
+    log_dir = home / ".local/share/vocotype/rime"
+    user_dir.mkdir(parents=True)
+    log_dir.mkdir(parents=True)
+    shared = _shared_rime_dir()
+    binding_available = importlib.util.find_spec("pyrime") is not None
+    if shared is not None:
+        shutil.copy2(shared / "default.yaml", user_dir / "default.yaml")
+
+    probe_code = """
+import importlib.util
+import json
 from pathlib import Path
 
+has_binding = importlib.util.find_spec("pyrime") is not None
+if not has_binding:
+    print(json.dumps({"status": "optional_unavailable", "session": False}))
+else:
+    import ibus.main as main
+    traits = main._rime_traits
+    session_id = main._rime_session_id
+    current = ""
+    if session_id and main._rime_api is not None:
+        current = main._rime_api.get_current_schema(session_id)
+    print(json.dumps({
+        "status": "initialized" if session_id else "optional_unavailable",
+        "session": bool(session_id),
+        "shared": traits.shared_data_dir if traits else "",
+        "user": traits.user_data_dir if traits else "",
+        "log": traits.log_dir if traits else "",
+        "current_schema": current,
+    }))
+"""
+    env = {
+        **os.environ,
+        "HOME": str(home),
+        "XDG_CONFIG_HOME": str(home / ".config"),
+        "XDG_STATE_HOME": str(home / ".local/state"),
+        "XDG_CACHE_HOME": str(home / ".cache"),
+        "PYTHONPATH": str(ROOT),
+    }
+    probe = subprocess.run(
+        [str(ROOT / ".venv/bin/python"), "-c", probe_code],
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+        check=False,
+    )
 
-def _skip_unless_install_validation_enabled():
-    """这些用例用于安装后验证；默认在 pytest 中跳过。"""
-    if "PYTEST_CURRENT_TEST" not in os.environ:
-        return
-    if os.environ.get("VOCOTYPE_VALIDATE_INSTALL") == "1":
-        return
-    try:
-        import pytest
-        pytest.skip("安装验证测试默认跳过，设置 VOCOTYPE_VALIDATE_INSTALL=1 启用")
-    except ImportError:
-        pass
-
-
-def check_mark(ok: bool) -> str:
-    return "✓" if ok else "✗"
-
-
-def test_directory_structure():
-    """测试目录结构"""
-    _skip_unless_install_validation_enabled()
-    print("\n[1] 检查目录结构...")
-
-    home = Path.home()
-    install_dir = home / ".local" / "share" / "vocotype"
-
-    results = []
-
-    # 检查安装目录
-    ok = install_dir.exists()
-    results.append(ok)
-    print(f"  {check_mark(ok)} 安装目录: {install_dir}")
-
-    # 检查子目录
-    for subdir in ["app", "ibus"]:
-        path = install_dir / subdir
-        ok = path.exists()
-        results.append(ok)
-        print(f"  {check_mark(ok)} {subdir}/")
-
-    # 检查启动脚本
-    launcher = home / ".local" / "libexec" / "ibus-engine-vocotype"
-    ok = launcher.exists() and os.access(launcher, os.X_OK)
-    results.append(ok)
-    print(f"  {check_mark(ok)} 启动脚本: {launcher}")
-
-    assert all(results), "目录结构检查失败"
-
-
-def test_python_deps():
-    """测试 Python 依赖"""
-    _skip_unless_install_validation_enabled()
-    print("\n[2] 检查 Python 依赖...")
-
-    results = []
-    deps = [
-        ("numpy", "NumPy"),
-        ("sounddevice", "SoundDevice"),
-        ("soundfile", "SoundFile"),
-    ]
-
-    for module, name in deps:
-        try:
-            __import__(module)
-            ok = True
-        except ImportError:
-            ok = False
-        results.append(ok)
-        print(f"  {check_mark(ok)} {name}")
-
-    assert all(results), "Python 依赖检查失败"
-
-
-def test_rime_integration():
-    """测试 Rime 集成"""
-    _skip_unless_install_validation_enabled()
-    print("\n[3] 检查 Rime 集成...")
-
-    home = Path.home()
-    vocotype_rime = home / ".config" / "vocotype" / "rime"
-    ibus_rime = home / ".config" / "ibus" / "rime"
-    shared_dirs = [Path("/usr/share/rime-data"), Path("/usr/local/share/rime-data")]
-    shared_data_dir = next((d for d in shared_dirs if d.exists()), None)
-
-    results = []
-
-    # 检查 pyrime 是否可用
-    try:
-        import pyrime
-        pyrime_ok = True
-        pyrime_version = getattr(pyrime, "__version__", "unknown")
-    except ImportError:
-        pyrime_ok = False
-        pyrime_version = "未安装"
-
-    results.append(pyrime_ok)
-    print(f"  {check_mark(pyrime_ok)} pyrime: {pyrime_version}")
-
-    if not pyrime_ok:
-        print("  (跳过 Rime 相关测试)")
-        return  # 纯语音版，不算失败
-
-    # 检查共享数据目录
-    ok = shared_data_dir is not None
-    results.append(ok)
-    print(f"  {check_mark(ok)} rime-data 目录: {shared_data_dir}")
-
-    if not ok:
-        print("  ⚠ 请先安装 rime-data 共享数据")
-        assert False, "缺少 rime-data 共享数据目录"
-
-    # 优先使用 ibus-rime 配置目录
-    if (ibus_rime / "default.yaml").exists():
-        results.append(True)
-        print(f"  {check_mark(True)} ibus-rime 配置: {ibus_rime}")
+    assert probe.returncode == 0, probe.stderr
+    payload = json.loads(probe.stdout.strip().splitlines()[-1])
+    if binding_available and shared is not None:
+        assert payload["status"] == "initialized", payload
+        assert payload["session"] is True
+        assert Path(payload["shared"]) == shared
+        assert Path(payload["user"]) == user_dir
+        assert Path(payload["log"]) == log_dir
     else:
-        # 回退到 vocotype 配置目录
-        ok = vocotype_rime.exists()
-        results.append(ok)
-        print(f"  {check_mark(ok)} vocotype rime 目录: {vocotype_rime}")
-
-        user_yaml = vocotype_rime / "user.yaml"
-        ok = user_yaml.exists()
-        results.append(ok)
-        print(f"  {check_mark(ok)} user.yaml: {user_yaml}")
-
-    assert all(results), "Rime 集成检查失败"
+        assert payload["status"] == "optional_unavailable"
+        assert payload["session"] is False
 
 
-def test_rime_functionality():
-    """测试 Rime 功能"""
-    _skip_unless_install_validation_enabled()
-    print("\n[4] 测试 Rime 功能...")
+def test_component_validation_detects_mismatch_without_touching_valid_component(
+    staged_install: StagedInstall,
+    tmp_path: Path,
+):
+    original = staged_install.component.read_bytes()
+    invalid_component = tmp_path / "vocotype-invalid.xml"
+    invalid_component.write_text(
+        "<component><exec>/wrong/launcher</exec>"
+        "<engines><engine><name>vocotype</name></engine></engines></component>\n",
+        encoding="utf-8",
+    )
 
-    try:
-        from pyrime.api import Traits, API
-        from pyrime.session import Session
-    except ImportError:
-        print("  (pyrime 未安装，跳过)")
-        return
+    invalid = inspect_installation(staged_install.home, invalid_component)
+    valid = inspect_installation(staged_install.home, staged_install.component)
 
-    home = Path.home()
-    ibus_rime = home / ".config" / "ibus" / "rime"
-    if (ibus_rime / "default.yaml").exists():
-        user_data_dir = ibus_rime
-    else:
-        user_data_dir = home / ".config" / "vocotype" / "rime"
-    log_dir = home / ".local" / "share" / "vocotype" / "rime"
-
-    if not user_data_dir.exists():
-        print("  ⚠ VoCoType Rime 配置不存在")
-        assert False, "VoCoType Rime 配置不存在"
-
-    if not log_dir.exists():
-        log_dir.mkdir(parents=True, exist_ok=True)
-
-    # 查找共享数据目录
-    shared_dirs = [Path("/usr/share/rime-data"), Path("/usr/local/share/rime-data")]
-    shared_data_dir = next((d for d in shared_dirs if d.exists()), None)
-
-    if shared_data_dir is None:
-        print("  ✗ 找不到 rime-data 目录")
-        assert False, "找不到 rime-data 目录"
-
-    results = []
-
-    try:
-        traits = Traits(
-            shared_data_dir=str(shared_data_dir),
-            user_data_dir=str(user_data_dir),
-            log_dir=str(log_dir),
-            distribution_name="VoCoType-Test",
-            distribution_code_name="vocotype-test",
-            distribution_version="1.0",
-            app_name="rime.vocotype.test",
-        )
-        print("  ✓ Traits 创建成功")
-        results.append(True)
-    except Exception as e:
-        print(f"  ✗ Traits 创建失败: {e}")
-        assert False, f"Traits 创建失败: {e}"
-
-    try:
-        api = API()
-        session = Session(traits=traits, api=api, id=api.create_session())
-        print("  ✓ Session 创建成功")
-        results.append(True)
-    except Exception as e:
-        print(f"  ✗ Session 创建失败: {e}")
-        assert False, f"Session 创建失败: {e}"
-
-    # 检查 schema
-    schema = session.get_current_schema()
-    schemas = session.get_schema_list()
-    schema_ids = [s.schema_id for s in schemas]
-
-    ok = len(schemas) > 0
-    results.append(ok)
-    print(f"  {check_mark(ok)} Schema 列表: {len(schemas)} 个方案")
-    if schemas:
-        print(f"      当前: {schema}")
-        print(f"      可用: {', '.join(schema_ids[:5])}{'...' if len(schema_ids) > 5 else ''}")
-
-    if not ok:
-        print("  ⚠ Schema 列表为空，可能是符号链接配置问题")
-        assert False, "Schema 列表为空"
-
-    # 测试输入
-    print("\n  测试输入 'ni'...")
-    for c in "ni":
-        session.process_key(ord(c), 0)
-
-    ctx = session.get_context()
-    if ctx:
-        preedit = ctx.composition.preedit if ctx.composition else ""
-        num_candidates = ctx.menu.num_candidates
-
-        ok = preedit == "ni"
-        results.append(ok)
-        print(f"  {check_mark(ok)} preedit: '{preedit}'")
-
-        ok = num_candidates > 0
-        results.append(ok)
-        print(f"  {check_mark(ok)} 候选词数量: {num_candidates}")
-
-        if ctx.menu.candidates:
-            print(f"      候选: {', '.join(c.text for c in ctx.menu.candidates[:5])}")
-    else:
-        print("  ✗ 无法获取上下文")
-        results.append(False)
-
-    assert all(results), "Rime 功能检查失败"
-
-
-def test_ibus_component():
-    """测试 IBus 组件"""
-    _skip_unless_install_validation_enabled()
-    print("\n[5] 检查 IBus 组件...")
-
-    home = Path.home()
-    results = []
-
-    # 检查组件文件位置
-    component_paths = [
-        home / ".local" / "share" / "ibus" / "component" / "vocotype.xml",
-        Path("/usr/share/ibus/component/vocotype.xml"),
-    ]
-
-    found = False
-    for path in component_paths:
-        if path.exists():
-            print(f"  ✓ 组件文件: {path}")
-            found = True
-            break
-
-    if not found:
-        print("  ✗ 组件文件未找到")
-        print(f"    检查位置: {component_paths}")
-
-    results.append(found)
-    assert all(results), "IBus 组件检查失败"
-
-
-def main():
-    print("=" * 50)
-    print("VoCoType IBus 安装验证测试")
-    print("=" * 50)
-
-    tests = [
-        ("目录结构", test_directory_structure),
-        ("Python 依赖", test_python_deps),
-        ("Rime 集成", test_rime_integration),
-        ("Rime 功能", test_rime_functionality),
-        ("IBus 组件", test_ibus_component),
-    ]
-
-    results = []
-    for name, test_func in tests:
-        try:
-            test_func()
-            ok = True
-        except AssertionError as e:
-            print(f"\n  ✗ 断言失败: {e}")
-            ok = False
-        except Exception as e:
-            print(f"\n  ✗ 测试异常: {e}")
-            ok = False
-        results.append((name, ok))
-
-    print("\n" + "=" * 50)
-    print("测试结果汇总")
-    print("=" * 50)
-
-    all_passed = True
-    for name, ok in results:
-        print(f"  {check_mark(ok)} {name}")
-        if not ok:
-            all_passed = False
-
-    print()
-    if all_passed:
-        print("✓ 所有测试通过！")
-        return 0
-    else:
-        print("✗ 部分测试失败，请检查上述问题")
-        return 1
-
-
-if __name__ == "__main__":
-    sys.exit(main())
+    assert invalid["ok"] is False
+    assert invalid["checks"]["ibus_component"] is False
+    assert valid["ok"] is True
+    assert staged_install.component.read_bytes() == original

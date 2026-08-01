@@ -1,0 +1,229 @@
+name: IBus PR Gate
+
+on:
+  pull_request:
+    branches:
+      - master
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ibus-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  PYTHONUNBUFFERED: "1"
+  UV_PYTHON_DOWNLOADS: never
+  VOCOTYPE_ALLOW_MODEL_DOWNLOAD: "false"
+
+jobs:
+  scope:
+    name: IBus-only scope
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check out the candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Require a branch in this repository
+        env:
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          if [ "$HEAD_REPOSITORY" != "$GITHUB_REPOSITORY" ]; then
+            echo "完整候选门禁只接受本仓库内的隔离分支。"
+            exit 1
+          fi
+
+      - name: Require an isolated agent branch
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          case "$HEAD_REF" in
+            agent/*) ;;
+            *)
+              echo "AI 修改必须来自 agent/* 隔离分支。"
+              exit 1
+              ;;
+          esac
+
+      - name: Reject legacy Fcitx5 changes
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git diff --name-only "$BASE_SHA"...HEAD > "$RUNNER_TEMP/changed-files.txt"
+          if grep -E '^fcitx5/' "$RUNNER_TEMP/changed-files.txt"; then
+            echo "VoCoType 当前只开发 IBus；请从这个 PR 移除 fcitx5/ 变更。"
+            exit 1
+          fi
+
+  ubuntu-gate:
+    name: Ubuntu isolated release checks
+    needs: scope
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out the candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install IBus, GTK and Rime system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            appstream \
+            bubblewrap \
+            build-essential \
+            dbus-x11 \
+            desktop-file-utils \
+            gir1.2-gtk-3.0 \
+            gir1.2-ibus-1.0 \
+            ibus \
+            libcairo2-dev \
+            libgirepository1.0-dev \
+            libglib2.0-dev \
+            libgtk-3-bin \
+            libibus-1.0-dev \
+            librime-data \
+            librime-dev \
+            libsndfile1-dev \
+            pkg-config \
+            portaudio19-dev \
+            rime-data-luna-pinyin
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          enable-cache: true
+          version: "0.11.25"
+
+      - name: Create the locked candidate environment
+        run: |
+          uv sync --frozen --python 3.12 --extra rime
+          uv pip install --python .venv/bin/python \
+            pytest==8.4.2 \
+            setuptools==80.9.0 \
+            wheel==0.45.1
+          .venv/bin/python -c "import gi; gi.require_version('IBus', '1.0'); gi.require_version('Gtk', '3.0'); from gi.repository import IBus, Gtk"
+
+      - name: Run the full IBus test suite on a private display
+        run: |
+          bwrap --die-with-parent --new-session --unshare-net \
+            --bind / / --dev-bind /dev /dev --proc /proc \
+            --chdir "$GITHUB_WORKSPACE" -- \
+            scripts/dev-guard.sh --private-display -- \
+              .venv/bin/python -m pytest -q \
+              --ignore=test/test_fcitx_backend.py \
+              -k "not fcitx"
+
+      - name: Rebuild and inspect the wheel twice
+        run: |
+          bwrap --die-with-parent --new-session --unshare-net \
+            --bind / / --dev-bind /dev /dev --proc /proc \
+            --chdir "$GITHUB_WORKSPACE" -- \
+            scripts/dev-guard.sh -- \
+              .venv/bin/python scripts/check-release-artifact.py \
+              --project-dir "$GITHUB_WORKSPACE" \
+              --json
+
+      - name: Check release inputs without installing
+        run: |
+          bwrap --die-with-parent --new-session --unshare-net \
+            --bind / / --dev-bind /dev /dev --proc /proc \
+            --chdir "$GITHUB_WORKSPACE" -- \
+            scripts/dev-guard.sh -- \
+              .venv/bin/python -m app.deployment \
+              --project-dir "$GITHUB_WORKSPACE" \
+              --preflight
+
+      - name: Smoke-test a private candidate IBus session
+        shell: bash
+        run: |
+          candidate_home="$(mktemp -d)"
+          trap 'rm -rf -- "$candidate_home"' EXIT
+          install -d -m 700 \
+            "$candidate_home/.config/vocotype" \
+            "$candidate_home/.config/ibus/rime"
+          printf '%s\n' \
+            '{"rime":{"schema":"luna_pinyin","user_data_dir":"~/.config/ibus/rime"}}' \
+            > "$candidate_home/.config/vocotype/ibus.json"
+          chmod 600 "$candidate_home/.config/vocotype/ibus.json"
+          HOME="$candidate_home" scripts/candidate-lab.sh \
+            --smoke \
+            --yes \
+            --json \
+            --timeout-seconds 20
+
+  fedora-tests:
+    name: Fedora isolated IBus tests
+    needs: scope
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    container:
+      image: fedora@sha256:6c75d5bf57cb0fa5aa4b92c6a83c86c791644496d9ac230de7711f5b8ec3b898
+    steps:
+      - name: Check out the candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Fedora system dependencies
+        run: |
+          dnf install -y \
+            appstream \
+            brise \
+            bubblewrap \
+            cairo-devel \
+            cairo-gobject-devel \
+            dbus-daemon \
+            desktop-file-utils \
+            gcc \
+            gcc-c++ \
+            git \
+            gobject-introspection-devel \
+            gtk3 \
+            gzip \
+            ibus \
+            ibus-devel \
+            librime \
+            librime-devel \
+            libsndfile-devel \
+            pkgconf-pkg-config \
+            portaudio-devel \
+            python3.12 \
+            python3.12-devel \
+            tar
+          dnf clean all
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          enable-cache: true
+          version: "0.11.25"
+
+      - name: Create the locked candidate environment
+        run: |
+          uv sync --frozen --python /usr/bin/python3.12 --extra rime
+          uv pip install --python .venv/bin/python pytest==8.4.2
+          .venv/bin/python -c "import gi; gi.require_version('IBus', '1.0'); gi.require_version('Gtk', '3.0'); from gi.repository import IBus, Gtk"
+
+      - name: Run the full IBus test suite on a private display
+        run: |
+          scripts/dev-guard.sh --private-display -- \
+            .venv/bin/python -m pytest -q \
+            --ignore=test/test_fcitx_backend.py \
+            -k "not fcitx"

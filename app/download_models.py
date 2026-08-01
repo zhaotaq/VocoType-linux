@@ -139,7 +139,7 @@ if __name__ == "__main__":
         sys.exit(1)
 
 
-def get_model_cache_path(model_name, revision):
+def get_model_cache_path(model_name, revision, *, allow_download=True):
     """
     离线优先获取模型路径
     1. 先检查本地缓存是否存在且完整
@@ -162,9 +162,14 @@ def get_model_cache_path(model_name, revision):
         base_file = model_dir / "model.onnx"
 
         # 只要有一个模型文件存在，就认为缓存有效
-        if quant_file.exists() or base_file.exists():
+        # 对于 SenseVoice，检查 bpe.model 即可
+        is_sensevoice = "sensevoice" in model_name.lower()
+        if quant_file.exists() or base_file.exists() or (is_sensevoice and (model_dir / "chn_jpn_yue_eng_ko_spectok.bpe.model").exists()):
             logger.info(f"使用本地缓存模型: {model_dir}")
             return str(model_dir)
+
+    if not allow_download:
+        raise FileNotFoundError(f"本地缓存中没有可用模型文件: {model_name}")
 
     # 本地不存在，需要下载
     logger.info(f"本地缓存不存在，开始下载模型: {model_name}")

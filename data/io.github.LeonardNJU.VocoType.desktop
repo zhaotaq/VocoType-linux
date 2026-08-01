@@ -1,0 +1,17 @@
+[Desktop Entry]
+Type=Application
+Name=VoCoType
+GenericName=Voice Input Method
+GenericName[zh_CN]=智能语音输入法
+Comment=Configure private voice input, prompts, workflows and diagnostics
+Comment[zh_CN]=配置私密语音输入、提示词、工作流与诊断
+Exec=vocotype-settings
+Icon=io.github.LeonardNJU.VocoType
+Terminal=false
+Categories=Utility;Accessibility;
+Keywords=voice;dictation;input method;microphone;
+Keywords[zh_CN]=语音;听写;输入法;麦克风;
+StartupNotify=true
+StartupWMClass=io.github.LeonardNJU.VocoType
+SingleMainWindow=true
+X-GNOME-UsesNotifications=true

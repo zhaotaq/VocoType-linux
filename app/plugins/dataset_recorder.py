@@ -96,7 +96,11 @@ def wrap_result_handler(
             with open(jsonl_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(record, ensure_ascii=False) + "\n")
             
-            logger.info("已保存数据集样本 %s (文本: %s)", item_id, record["text"][:50])
+            logger.info(
+                "已保存数据集样本 %s (text_len=%d)",
+                item_id,
+                len(record["text"] or ""),
+            )
         except Exception as exc:
             logger.error("保存数据集失败: %s", exc, exc_info=True)
             # 吞掉异常，不影响正常流程

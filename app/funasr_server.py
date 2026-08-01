@@ -34,8 +34,28 @@ from app.text_normalizer import normalize_text
 logger = logging.getLogger(__name__)
 
 
+def _truthy(value) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    return False
+
+
+def _text_log_summary(text: str, *, log_text: bool = False, limit: int = 100) -> str:
+    if not log_text:
+        return f"len={len(text or '')} text=<redacted>"
+    cleaned = (text or "").replace("\n", " ").replace("\t", " ")
+    cleaned = " ".join(cleaned.split())
+    if len(cleaned) > limit:
+        cleaned = f"{cleaned[:limit]}..."
+    return f"len={len(text or '')} text='{cleaned}'"
+
+
 class FunASRServer:
-    def __init__(self):
+    def __init__(self, *, allow_model_download=None):
         self.asr_model = None
         self.vad_model = None
         self.punc_model = None
@@ -43,6 +63,11 @@ class FunASRServer:
         self.running = True
         self.transcription_count = 0  # 转录计数器
         self.total_audio_duration = 0.0  # 总音频时长
+        if allow_model_download is None:
+            allow_model_download = _truthy(
+                os.environ.get("VOCOTYPE_ALLOW_MODEL_DOWNLOAD", "true")
+            )
+        self.allow_model_download = bool(allow_model_download)
 
         # 使用统一配置
         self.model_revision = MODEL_REVISION
@@ -81,18 +106,18 @@ class FunASRServer:
             if self.asr_model is not None:
                 logger.debug("释放 ASR 模型")
                 self.asr_model = None
-            
+
             if self.vad_model is not None:
                 logger.debug("释放 VAD 模型")
                 self.vad_model = None
-            
+
             if self.punc_model is not None:
                 logger.debug("释放标点模型")
                 self.punc_model = None
-            
+
             # 执行最后一次内存清理（包括 gc.collect 强制回收）
             self._cleanup_memory()
-            
+
             logger.info("FunASR 服务器资源清理完成")
         except Exception as e:
             logger.error(f"清理 FunASR 资源时出错: {str(e)}")
@@ -121,16 +146,79 @@ class FunASRServer:
         """加载ASR模型"""
         try:
             model_name_lower = str(self.model_names["asr"]).lower()
-            
-            # 如果是 ONNX 模型，使用 funasr_onnx 专用加载器
-            if "onnx" in model_name_lower:
+
+            if "sensevoice" in model_name_lower:
+                from funasr_onnx import SenseVoiceSmall
+                logger.info("开始加载 SenseVoice ONNX模型: %s", self.model_names["asr"])
+                try:
+                    model_dir = get_model_cache_path(
+                        self.model_names["asr"],
+                        self.model_revision,
+                        allow_download=self.allow_model_download,
+                    )
+                except Exception as e:
+                    logger.error("获取 SenseVoice 模型路径失败: %s", e)
+                    return False
+
+                # 确保 model_quant.onnx 存在
+                base_quant_file = os.path.join(model_dir, "model_quant.onnx")
+                if not os.path.exists(base_quant_file):
+                    onnx_dir = model_dir + "-onnx"
+                    src_quant_file = os.path.join(onnx_dir, "model_quant.onnx")
+
+                    if (
+                        not os.path.exists(src_quant_file)
+                        and self.allow_model_download
+                    ):
+                        logger.info("本地未发现 SenseVoice-onnx 模型，正在自动从 ModelScope 下载...")
+                        try:
+                            from modelscope.hub.snapshot_download import snapshot_download
+                            os.environ["no_proxy"] = os.environ.get("no_proxy", "") + ",modelscope.cn,www.modelscope.cn"
+                            os.environ["NO_PROXY"] = os.environ.get("NO_PROXY", "") + ",modelscope.cn,www.modelscope.cn"
+                            snapshot_download(self.model_names["asr"] + "-onnx", cache_dir=None)
+                        except Exception as download_err:
+                            logger.error("自动下载 SenseVoice-onnx 失败: %s", download_err)
+
+                    if os.path.exists(src_quant_file):
+                        try:
+                            import shutil
+                            logger.info("正在复制 model_quant.onnx 从 %s 到 %s", src_quant_file, base_quant_file)
+                            shutil.copy(src_quant_file, base_quant_file)
+                        except Exception as copy_err:
+                            logger.error("复制 model_quant.onnx 失败: %s", copy_err)
+
+                if not os.path.exists(base_quant_file):
+                    logger.error("SenseVoice 缺少 model_quant.onnx 文件: %s", model_dir)
+                    return False
+
+                device_id = -1  # CPU
+                if self.device and "cuda" in self.device:
+                    try:
+                        device_id = int(self.device.split(":")[-1])
+                    except Exception:
+                        device_id = 0
+
+                num_threads = int(os.environ.get("OMP_NUM_THREADS", "8"))
+
+                self.asr_model = SenseVoiceSmall(
+                    str(model_dir),
+                    batch_size=1,
+                    device_id=device_id,
+                    quantize=True,
+                    intra_op_num_threads=num_threads,
+                )
+                logger.info("SenseVoice ONNX模型加载完成")
+                return True
+
+            elif "onnx" in model_name_lower:
                 from funasr_onnx.paraformer_bin import Paraformer
 
                 logger.info("开始加载ASR ONNX模型: %s", self.model_names["asr"])
                 try:
                     model_dir = get_model_cache_path(
                         self.model_names["asr"],
-                        self.model_revision
+                        self.model_revision,
+                        allow_download=self.allow_model_download,
                     )
                 except Exception as e:
                     logger.error("下载 ASR ONNX 模型失败: %s", e)
@@ -152,7 +240,7 @@ class FunASRServer:
                         device_id = int(self.device.split(":")[-1])
                     except Exception:
                         device_id = 0
-                
+
                 # 性能优化参数
                 num_threads = int(os.environ.get("OMP_NUM_THREADS", "8"))
 
@@ -166,9 +254,9 @@ class FunASRServer:
                 logger.info("ASR ONNX模型加载完成")
                 return True
             else:
-                logger.error("仅支持 ONNX 模型加载，当前模型名称: %s", self.model_names["asr"]) 
+                logger.error("仅支持 ONNX 模型加载，当前模型名称: %s", self.model_names["asr"])
                 return False
-                
+
         except Exception as e:
             logger.error(f"ASR模型加载失败: {str(e)}")
             logger.debug(traceback.format_exc())
@@ -205,7 +293,7 @@ class FunASRServer:
                     device_id = int(self.device.split(":")[-1])
                 except Exception:
                     device_id = 0
-            
+
             num_threads = int(os.environ.get("OMP_NUM_THREADS", "8"))
 
             self.vad_model = Fsmn_vad(
@@ -253,7 +341,7 @@ class FunASRServer:
                     device_id = int(self.device.split(":")[-1])
                 except Exception:
                     device_id = 0
-            
+
             num_threads = int(os.environ.get("OMP_NUM_THREADS", "8"))
 
             self.punc_model = CT_Transformer(
@@ -351,7 +439,7 @@ class FunASRServer:
                 if thread.is_alive():
                     timeout_occurred = True
                     logger.error("模型加载线程超时，线程仍在运行")
-            
+
             # 检查是否有超时
             if timeout_occurred:
                 return {
@@ -373,10 +461,10 @@ class FunASRServer:
             logger.info(
                 f"所有FunASR模型并行初始化完成，总耗时: {total_time:.2f}秒"
             )
-            
+
             # 预热librosa，避免首次load时的初始化延迟
             self._warmup_librosa()
-            
+
             return {
                 "success": True,
                 "message": f"FunASR模型并行初始化成功，耗时: {total_time:.2f}秒",
@@ -417,6 +505,7 @@ class FunASRServer:
                 "use_punc": os.environ.get("FUNASR_USE_PUNC", "true").lower() not in ("0", "false", "no"),
                 "normalize_chinese_numbers": True,
                 "language": "zh",
+                "log_text": _truthy(os.environ.get("VOCOTYPE_LOG_TEXT", "0")),
             }
 
             if options:
@@ -500,7 +589,10 @@ class FunASRServer:
                     )
                 else:
                     # ONNX 模型直接调用（funasr_onnx.Paraformer）
-                    asr_result = self.asr_model([audio_path_for_asr])
+                    kwargs = {}
+                    if 'sensevoice' in str(self.model_names.get('asr', '')).lower():
+                        kwargs['language'] = default_options.get('language', 'zh')
+                    asr_result = self.asr_model([audio_path_for_asr], **kwargs)
             finally:
                 if tmp_vad_path:
                     try:
@@ -526,7 +618,13 @@ class FunASRServer:
             else:
                 raw_text = str(asr_result)
 
-            logger.info(f"ASR识别完成，原始文本: {raw_text[:100]}...")
+            # 如果是 SenseVoice 模型，清洗特殊标签
+            if "sensevoice" in str(self.model_names.get("asr", "")).lower():
+                import re
+                raw_text = re.sub(r'<\|.*?\|>', '', raw_text)
+
+            log_text = _truthy(default_options.get("log_text", False))
+            logger.info("ASR识别完成，原始文本: %s", _text_log_summary(raw_text, log_text=log_text))
 
             # 使用标点恢复（ONNX 的 CT_Transformer 直接调用）
             final_text = raw_text
@@ -576,7 +674,7 @@ class FunASRServer:
                 self._cleanup_memory()
                 logger.info(f"已完成 {self.transcription_count} 次转录，执行内存清理")
 
-            logger.info(f"转录完成，最终文本: {final_text[:100]}...")
+            logger.info("转录完成，最终文本: %s", _text_log_summary(final_text, log_text=log_text))
             return result
 
         except Exception as e:
@@ -602,16 +700,16 @@ class FunASRServer:
         try:
             logger.info("开始预热librosa，触发音频库初始化...")
             warmup_start = time.time()
-            
+
             import tempfile
             import numpy as np
             import wave
-            
+
             # 创建一个极短的测试音频（10ms）
             sample_rate = 16000
             samples = int(sample_rate * 0.01)
             audio_data = np.zeros(samples, dtype=np.int16)
-            
+
             # 写入临时WAV文件
             with tempfile.NamedTemporaryFile(suffix='.wav', delete=False) as tmp_file:
                 tmp_path = tmp_file.name
@@ -620,12 +718,12 @@ class FunASRServer:
                     wf.setsampwidth(2)
                     wf.setframerate(sample_rate)
                     wf.writeframes(audio_data.tobytes())
-            
+
             try:
                 # 调用librosa.load触发初始化（这是funasr_onnx内部使用的）
                 import librosa
                 _, _ = librosa.load(tmp_path, sr=16000)
-                
+
                 warmup_time = time.time() - warmup_start
                 logger.info(f"librosa预热完成，耗时: {warmup_time:.2f}秒")
             finally:
@@ -633,10 +731,10 @@ class FunASRServer:
                     os.remove(tmp_path)
                 except Exception:
                     pass
-                    
+
         except Exception as e:
             logger.warning(f"librosa预热失败（不影响使用）: {str(e)}")
-    
+
     def _cleanup_memory(self):
         """生产环境内存清理"""
         try:
@@ -696,7 +794,7 @@ def main():
     project_root = os.path.dirname(os.path.abspath(__file__))
     log_dir = os.path.join(project_root, "logs")
     setup_logging("INFO", log_dir)
-    
+
     parser = _build_cli_parser()
     args = parser.parse_args()
 
